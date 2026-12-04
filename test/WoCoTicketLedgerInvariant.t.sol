@@ -878,14 +878,42 @@ contract LedgerHandler is Test {
             try ledger.replace(id, items) {
                 landed = true;
             } catch {}
+        } else if (r == 4 && pick % 2 == 1) {
+            landed = _pastCeiling(pick);
         } else {
             landed = _approvedUnauthorised(r, id, _one(slot, current, epoch, to, bytes32(0)), pick);
         }
         if (landed) unauthorisedReplacementLanded = true;
     }
 
+    /// Road 4, odd pick: a delegate AT the ceiling with budget to spare (the
+    /// approval road never goes past it, so without this nothing would show
+    /// the ceiling holds). A fresh event with one ticket, ceiling 1, takes its
+    /// one approved swap, recorded as `replace` records it; a second, signed
+    /// for a budget of 1000, must revert.
+    function _pastCeiling(uint256 pick) internal returns (bool landed) {
+        if (bearerMintsSeenDisabled) return false;
+        bytes32 id = _registerFresh(address(this));
+        (uint256 slot, bool ok) = _mintBearerTo(id, vm.addr(actorKeys[0]));
+        if (!ok) return false;
+        address to = vm.addr(actorKeys[1 + pick % (actorKeys.length - 1)]);
+        if (!_replaceBy(3, id, slot, to, bytes32(0), pick)) return false;
+        seenSlotOwner[id][slot] = to;
+        seenOwnerChanges[id][slot]++;
+
+        address next = to == address(0x4) ? address(0x5) : address(0x4);
+        WoCoTicketLedger.Replacement[] memory items = _one(slot, to, ledger.slotEpochs(id, slot), next, bytes32(0));
+        (WoCoTicketLedger.ReplaceApprovalTerms memory terms, bytes memory sig) =
+            _approval(keyOf[expectedKey[id]], id, DELEGATE, 1000);
+        vm.prank(DELEGATE);
+        try ledger.replaceApproved(id, items, terms, sig) {
+            landed = true;
+        } catch {}
+    }
+
     /// `replaceUnauthorised`'s approval roads: 2 signed by a key not the
-    /// event's, 3 for a retired delegate, 4 the delegate past its budget.
+    /// event's, 3 for a retired delegate, 4 (even pick) the delegate past its
+    /// budget; odd pick is `_pastCeiling`.
     function _approvedUnauthorised(
         uint256 r,
         bytes32 id,
