@@ -517,17 +517,17 @@ contract WoCoTicketLedgerV3Test is Test {
     function test_Note_AKeptKeyCannotNoteToItself() public {
         bytes32 id = _register();
         (, bytes32[] memory leaves) = _sell(id, 3);
-        address thief = vm.addr(0x7111EF);
+        address keeper = vm.addr(0x7111EF);
         vm.warp(END_TS);
-        bytes memory sig = _note(id, 1, thief, BURNER + 1);
+        bytes memory sig = _note(id, 1, keeper, BURNER + 1);
 
         vm.expectRevert(WoCoTicketLedger.HoldingMismatch.selector);
-        ledger.handoverSlotWithSignature(id, 1, thief, _answer(1), NK, leaves, sig);
+        ledger.handoverSlotWithSignature(id, 1, keeper, _answer(1), NK, leaves, sig);
 
-        bytes32[] memory forged = _order(0, 3);
-        forged[1] = _leaf(thief, _answer(1), NK);
+        bytes32[] memory ownList = _order(0, 3);
+        ownList[1] = _leaf(keeper, _answer(1), NK);
         vm.expectRevert(WoCoTicketLedger.HoldingMismatch.selector);
-        ledger.handoverSlotWithSignature(id, 1, thief, _answer(1), NK, forged, sig);
+        ledger.handoverSlotWithSignature(id, 1, keeper, _answer(1), NK, ownList, sig);
 
         _handover(id, 1, leaves);
         assertEq(ledger.slotOwner(id, 1), _buyer(1));
@@ -1027,10 +1027,10 @@ contract WoCoTicketLedgerV3Test is Test {
         vm.prank(stranger);
         ledger.replaceApproved(id, items, a, sig);
 
-        bytes memory forged = _sign(OTHER_KEY, ledger.replaceApprovalDigest(id, stranger, 5, a.issuedAt, a.deadline));
+        bytes memory otherKeys = _sign(OTHER_KEY, ledger.replaceApprovalDigest(id, stranger, 5, a.issuedAt, a.deadline));
         vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
         vm.prank(stranger);
-        ledger.replaceApproved(id, items, a, forged);
+        ledger.replaceApproved(id, items, a, otherKeys);
         assertEq(ledger.replacementsUsed(id, stranger), 0);
     }
 

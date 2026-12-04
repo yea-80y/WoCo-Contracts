@@ -80,6 +80,9 @@ contract LedgerHandler is Test {
 
     /// Slot owners observed at mint time, to prove slots are never rewritten.
     mapping(bytes32 => mapping(uint256 => address)) public seenSlotOwner;
+    /// Every owner change the handler saw land after the mint (transfers,
+    /// replacements, notes; never a seat move): what `slotEpochs` must equal.
+    mapping(bytes32 => mapping(uint256 => uint256)) public seenOwnerChanges;
     /// Coverage witnesses. Every handler action early-returns on unusable input,
     /// so "the flag stayed false" is only meaningful if attempts were actually
     /// made — without these the invariant passes vacuously.
@@ -405,6 +408,7 @@ contract LedgerHandler is Test {
         try ledger.transferSlot(id, slot, newOwner) {
             if (locked) lockedKeyBroken = true;
             seenSlotOwner[id][slot] = newOwner;
+            seenOwnerChanges[id][slot]++;
             seenMoved[id][slot] = true;
             transfersMade++;
         } catch {
@@ -453,6 +457,7 @@ contract LedgerHandler is Test {
         try ledger.transferSlotWithSignature(id, slot, to, deadline, sig) {
             if (locked) lockedKeyBroken = true;
             seenSlotOwner[id][slot] = to;
+            seenOwnerChanges[id][slot]++;
             seenMoved[id][slot] = true;
             signedTransfersMade++;
             lastSpent = SpentSignature({eventId: id, slot: slot, from: current, to: to, deadline: deadline, sig: sig});
@@ -546,6 +551,7 @@ contract LedgerHandler is Test {
         vm.prank(submitter);
         try ledger.transferSlotWithSignature(id, slot, to, deadline, sig) {
             seenSlotOwner[id][slot] = to;
+            seenOwnerChanges[id][slot]++;
             seenMoved[id][slot] = true;
             signedTransfersMade++;
         } catch {
@@ -555,6 +561,7 @@ contract LedgerHandler is Test {
         vm.prank(to);
         try ledger.transferSlot(id, slot, from) {
             seenSlotOwner[id][slot] = from;
+            seenOwnerChanges[id][slot]++;
             transfersMade++;
         } catch {
             return;
@@ -658,11 +665,27 @@ contract LedgerHandler is Test {
     /// anyone, or the delegate's standing approval. Half the time to a
     /// corrected buyer (a new slot leaf the note then follows); otherwise the
     /// fingerprint stays. The new key is an actor key, so a note can follow.
+    ///
+    /// Four roads share this one action, so at its share of a sequence's calls
+    /// a road often got none (measured: every 64-run campaign starved one).
+    /// Coverage first: while any road has never landed, a call takes each such
+    /// road once, each on a slot `_replaceable` provides; after that, the
+    /// fuzzed road (the #18 lesson again).
     function replace(uint256 eventIndex, uint256 pick, uint256 road, uint256 toSeed) external {
         if (eventIds.length == 0) return;
+        if (accountReplacements == 0 || keyReplacements == 0 || signedReplacements == 0 || approvedReplacements == 0) {
+            if (accountReplacements == 0) _replaceOnce(eventIndex, pick, 0, toSeed);
+            if (keyReplacements == 0) _replaceOnce(eventIndex, pick, 1, toSeed);
+            if (signedReplacements == 0) _replaceOnce(eventIndex, pick, 2, toSeed);
+            if (approvedReplacements == 0) _replaceOnce(eventIndex, pick, 3, toSeed);
+            return;
+        }
+        _replaceOnce(eventIndex, pick, road % 4, toSeed);
+    }
+
+    function _replaceOnce(uint256 eventIndex, uint256 pick, uint256 r, uint256 toSeed) internal {
         (bytes32 id, uint256 slot, bool ok) = _replaceable(eventIndex, pick);
         if (!ok) return;
-        uint256 r = road % 4;
         // The approval road on an event where the delegate has used its
         // ceiling: a fresh event in this same call.
         if (r == 3 && !_delegateHasRoom(id)) {
@@ -682,6 +705,7 @@ contract LedgerHandler is Test {
             forbiddenReplacement = true;
         }
         seenSlotOwner[id][slot] = to;
+        seenOwnerChanges[id][slot]++;
         if (leaf != bytes32(0)) _correctBuyer(id, slot, toSeed);
     }
 
@@ -1130,6 +1154,7 @@ contract LedgerHandler is Test {
 
     function _noteLanded(bytes32 id, uint256 slot, address to, bytes memory sig) internal {
         seenSlotOwner[id][slot] = to;
+        seenOwnerChanges[id][slot]++;
         seenMoved[id][slot] = true;
         seenHandedOver[id][slot] = true;
         notesMade++;
@@ -2082,7 +2107,9 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// replacement), and on a card ticket exactly when the note did: the
     /// locked-key rule. Every claimed slot carries a fingerprint, a sale with
     /// receipts exactly the root the handler computed, and every slot leaf is
-    /// exactly the one its last corrected replacement set.
+    /// exactly the one its last corrected replacement set. `slotEpochs` is
+    /// exactly the number of owner changes: a note dies on every one, and on
+    /// nothing else.
     /// forge-config: default.invariant.runs = 64
     function invariant_ReplacementIsBounded() public view {
         assertFalse(handler.forbiddenReplacement(), "a replacement or bearer mint landed that the rules forbid");
@@ -2112,6 +2139,9 @@ contract WoCoTicketLedgerInvariantTest is Test {
             assertEq(bearer, handler.seenBearer(id, s), "a slot's bearer bit is not as minted");
             assertEq(held, handler.seenMoved(id, s), "held is not exactly 'a holder moved it or the note did'");
             if (bearer) assertEq(held, handler.seenHandedOver(id, s), "a card ticket is held other than by the note");
+            // Fable condition 10: the owner never changes without the epoch a
+            // note names, and a seat move never moves it.
+            assertEq(ledger.slotEpochs(id, s), handler.seenOwnerChanges(id, s), "slotEpochs is not the count of owner changes");
             (uint64 first, bytes32 root, bytes32 leaf) = ledger.getSlotHolding(id, s);
             assertTrue(root != bytes32(0), "a claimed slot has no fingerprint");
             bytes32 computed = handler.noteRoot(id, first);
