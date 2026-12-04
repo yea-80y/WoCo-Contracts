@@ -30,6 +30,8 @@ contract WoCoTicketLedgerTest is Test {
     address newHolder = address(0xA11CE);
 
     bytes32 constant MANIFEST = keccak256("manifest");
+    /// Any non-zero receipt fingerprint: these tests are not about it (version 3 refuses zero).
+    bytes32 constant ROOT     = keccak256("holding-root");
     uint64  constant SUPPLY   = 10;
     uint64  END_TS; // set in setUp (block.timestamp + 7d)
 
@@ -218,7 +220,7 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 eventId = _register();
 
         vm.prank(sponsor);
-        uint256 slot = ledger.claimFor(eventId, buyer, keccak256("stripe-ref"));
+        uint256 slot = ledger.claimFor(eventId, buyer, keccak256("stripe-ref"), ROOT);
 
         assertEq(slot, 0);
         assertEq(ledger.slotOwner(eventId, 0), buyer);
@@ -233,9 +235,9 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 eventId = _register();
 
         vm.prank(sponsor);
-        assertEq(ledger.claimFor(eventId, buyer, bytes32(0)), 0);
+        assertEq(ledger.claimFor(eventId, buyer, bytes32(0), ROOT), 0);
         vm.prank(sponsor);
-        assertEq(ledger.claimFor(eventId, recipient, bytes32(0)), 1);
+        assertEq(ledger.claimFor(eventId, recipient, bytes32(0), ROOT), 1);
 
         (, uint64 nextSlot, , ) = ledger.getEvent(eventId);
         assertEq(nextSlot, 2);
@@ -248,20 +250,20 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 eventId = _register();
         vm.expectRevert(WoCoTicketLedger.NotAuthorised.selector);
         vm.prank(buyer);
-        ledger.claimFor(eventId, buyer, bytes32(0));
+        ledger.claimFor(eventId, buyer, bytes32(0), ROOT);
     }
 
     function test_ClaimFor_RevertZeroOwner() public {
         bytes32 eventId = _register();
         vm.expectRevert(WoCoTicketLedger.ZeroAddress.selector);
         vm.prank(sponsor);
-        ledger.claimFor(eventId, address(0), bytes32(0));
+        ledger.claimFor(eventId, address(0), bytes32(0), ROOT);
     }
 
     function test_ClaimFor_RevertEventNotFound() public {
         vm.expectRevert(WoCoTicketLedger.EventNotFound.selector);
         vm.prank(sponsor);
-        ledger.claimFor(keccak256("nope"), buyer, bytes32(0));
+        ledger.claimFor(keccak256("nope"), buyer, bytes32(0), ROOT);
     }
 
     function test_ClaimFor_RevertCancelled() public {
@@ -271,7 +273,7 @@ contract WoCoTicketLedgerTest is Test {
 
         vm.expectRevert(WoCoTicketLedger.AlreadyCancelled.selector);
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, bytes32(0));
+        ledger.claimFor(eventId, buyer, bytes32(0), ROOT);
     }
 
     function test_ClaimFor_RevertAfterEventEnds() public {
@@ -280,18 +282,18 @@ contract WoCoTicketLedgerTest is Test {
 
         vm.expectRevert(WoCoTicketLedger.SalesClosed.selector);
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, bytes32(0));
+        ledger.claimFor(eventId, buyer, bytes32(0), ROOT);
     }
 
     function test_ClaimFor_RevertSoldOut() public {
         bytes32 eventId = _register();
 
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(SUPPLY), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(SUPPLY), bytes32(0), ROOT);
 
         vm.expectRevert(WoCoTicketLedger.InsufficientSupply.selector);
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, bytes32(0));
+        ledger.claimFor(eventId, buyer, bytes32(0), ROOT);
     }
 
     // ── batchClaimFor: happy path ─────────────────────────────────────────────
@@ -303,7 +305,7 @@ contract WoCoTicketLedgerTest is Test {
         owners[1] = recipient;
 
         vm.prank(sponsor);
-        uint256 first = ledger.batchClaimFor(eventId, owners, keccak256("stripe-batch"));
+        uint256 first = ledger.batchClaimFor(eventId, owners, keccak256("stripe-batch"), ROOT);
 
         assertEq(first, 0);
         assertEq(ledger.slotOwner(eventId, 0), buyer);
@@ -321,7 +323,7 @@ contract WoCoTicketLedgerTest is Test {
     function test_BatchClaimFor_ExactlyFillsSupply() public {
         bytes32 eventId = _register();
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(SUPPLY), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(SUPPLY), bytes32(0), ROOT);
         assertEq(ledger.remaining(eventId), 0);
     }
 
@@ -331,14 +333,14 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 eventId = _register();
         vm.expectRevert(WoCoTicketLedger.NotAuthorised.selector);
         vm.prank(buyer);
-        ledger.batchClaimFor(eventId, _owners(2), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(2), bytes32(0), ROOT);
     }
 
     function test_BatchClaimFor_RevertEmpty() public {
         bytes32 eventId = _register();
         vm.expectRevert(WoCoTicketLedger.BatchEmpty.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, new address[](0), bytes32(0));
+        ledger.batchClaimFor(eventId, new address[](0), bytes32(0), ROOT);
     }
 
     function test_BatchClaimFor_RevertTooLarge() public {
@@ -347,7 +349,7 @@ contract WoCoTicketLedgerTest is Test {
 
         vm.expectRevert(WoCoTicketLedger.BatchTooLarge.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(101), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(101), bytes32(0), ROOT);
     }
 
     function test_BatchClaimFor_AcceptsBatchLimit() public {
@@ -355,7 +357,7 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 eventId = ledger.registerEvent(organiser, organiser,200, MANIFEST, END_TS);
 
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(100), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(100), bytes32(0), ROOT);
         assertEq(ledger.remaining(eventId), 100);
     }
 
@@ -363,7 +365,7 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 eventId = _register();
         vm.expectRevert(WoCoTicketLedger.InsufficientSupply.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(SUPPLY + 1), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(SUPPLY + 1), bytes32(0), ROOT);
     }
 
     function test_BatchClaimFor_RevertZeroOwner() public {
@@ -374,13 +376,13 @@ contract WoCoTicketLedgerTest is Test {
 
         vm.expectRevert(WoCoTicketLedger.ZeroAddress.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, owners, bytes32(0));
+        ledger.batchClaimFor(eventId, owners, bytes32(0), ROOT);
     }
 
     function test_BatchClaimFor_RevertEventNotFound() public {
         vm.expectRevert(WoCoTicketLedger.EventNotFound.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(keccak256("nope"), _owners(2), bytes32(0));
+        ledger.batchClaimFor(keccak256("nope"), _owners(2), bytes32(0), ROOT);
     }
 
     function test_BatchClaimFor_RevertCancelled() public {
@@ -390,7 +392,7 @@ contract WoCoTicketLedgerTest is Test {
 
         vm.expectRevert(WoCoTicketLedger.AlreadyCancelled.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(2), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(2), bytes32(0), ROOT);
     }
 
     function test_BatchClaimFor_RevertAfterEventEnds() public {
@@ -399,7 +401,7 @@ contract WoCoTicketLedgerTest is Test {
 
         vm.expectRevert(WoCoTicketLedger.SalesClosed.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(2), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(2), bytes32(0), ROOT);
     }
 
     // ── cancelEvent ───────────────────────────────────────────────────────────
@@ -469,11 +471,11 @@ contract WoCoTicketLedgerTest is Test {
 
         vm.expectRevert(WoCoTicketLedger.AlreadyCancelled.selector);
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, bytes32(0));
+        ledger.claimFor(eventId, buyer, bytes32(0), ROOT);
 
         vm.expectRevert(WoCoTicketLedger.AlreadyCancelled.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(1), bytes32(0));
+        ledger.batchClaimFor(eventId, _owners(1), bytes32(0), ROOT);
     }
 
     /// Slots minted before cancellation are untouched — cancelling stops future
@@ -481,7 +483,7 @@ contract WoCoTicketLedgerTest is Test {
     function test_Cancel_PreservesExistingSlots() public {
         bytes32 eventId = _register();
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, keccak256("ref"));
+        ledger.claimFor(eventId, buyer, keccak256("ref"), ROOT);
 
         vm.prank(organiser);
         ledger.cancelEvent(eventId);
@@ -600,14 +602,14 @@ contract WoCoTicketLedgerTest is Test {
         vm.warp(uint256(END_TS) - 1);
         assertEq(ledger.remaining(eventId), SUPPLY, "the last second before the cutoff still sells");
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, bytes32(0));
+        ledger.claimFor(eventId, buyer, bytes32(0), ROOT);
         assertEq(ledger.remaining(eventId), SUPPLY - 1);
 
         vm.warp(uint256(END_TS));
         assertEq(ledger.remaining(eventId), 0, "the cutoff second itself does not");
         vm.expectRevert(WoCoTicketLedger.SalesClosed.selector);
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, bytes32(0));
+        ledger.claimFor(eventId, buyer, bytes32(0), ROOT);
     }
 
     /// Non-zero exactly when a sponsor mint succeeds — across sales,
@@ -622,7 +624,7 @@ contract WoCoTicketLedgerTest is Test {
         sold = bound(sold, 0, SUPPLY);
         if (sold > 0) {
             vm.prank(sponsor);
-            ledger.batchClaimFor(eventId, _owners(sold), bytes32(0));
+            ledger.batchClaimFor(eventId, _owners(sold), bytes32(0), ROOT);
         }
         if (cancelled) {
             vm.prank(organiser);
@@ -632,7 +634,7 @@ contract WoCoTicketLedgerTest is Test {
 
         uint256 left = ledger.remaining(eventId);
         vm.prank(sponsor);
-        try ledger.claimFor(eventId, buyer, bytes32(0)) {
+        try ledger.claimFor(eventId, buyer, bytes32(0), ROOT) {
             assertGt(left, 0, "claimFor succeeded while remaining reported 0");
         } catch {
             assertEq(left, 0, "claimFor reverted while remaining reported stock");
@@ -689,7 +691,7 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 eventId = _register();
 
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, bytes32(0));
+        ledger.claimFor(eventId, buyer, bytes32(0), ROOT);
 
         address newPayments = address(0xBB1);
         vm.startPrank(owner);
@@ -700,11 +702,11 @@ contract WoCoTicketLedgerTest is Test {
         // Old sponsor can no longer mint.
         vm.expectRevert(WoCoTicketLedger.NotAuthorised.selector);
         vm.prank(sponsor);
-        ledger.claimFor(eventId, recipient, bytes32(0));
+        ledger.claimFor(eventId, recipient, bytes32(0), ROOT);
 
         // New one can, and the earlier slot is untouched.
         vm.prank(newPayments);
-        assertEq(ledger.claimFor(eventId, recipient, bytes32(0)), 1);
+        assertEq(ledger.claimFor(eventId, recipient, bytes32(0), ROOT), 1);
         assertEq(ledger.slotOwner(eventId, 0), buyer);
     }
 
@@ -750,7 +752,7 @@ contract WoCoTicketLedgerTest is Test {
         emit SlotClaimed(eventId, 0, buyer, sponsor, keccak256("ref"));
 
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, keccak256("ref"));
+        ledger.claimFor(eventId, buyer, keccak256("ref"), ROOT);
     }
 
     /// One log per slot, each carrying its own owner — the server counts these
@@ -767,7 +769,7 @@ contract WoCoTicketLedgerTest is Test {
         emit SlotClaimed(eventId, 1, recipient, sponsor, keccak256("batch"));
 
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, owners, keccak256("batch"));
+        ledger.batchClaimFor(eventId, owners, keccak256("batch"), ROOT);
     }
 
     function test_Emit_EventCancelled_CarriesCanceller() public {
@@ -829,10 +831,11 @@ contract WoCoTicketLedgerTest is Test {
     /// parameter rename — `claimFor`'s `owner` became `to` — is invisible to it,
     /// but a type change here would break fulfilment with no compile error
     /// anywhere. The signatures are written out, as in `_expectedId`, so that
-    /// drift has to be made in two places.
+    /// drift has to be made in two places. Version 3's mints take the receipt
+    /// fingerprint last: the server's version 3 ABI must say so.
     function test_ServerAbi_SelectorsUnchanged() public pure {
-        assertEq(bytes32(WoCoTicketLedger.claimFor.selector),      bytes32(bytes4(keccak256("claimFor(bytes32,address,bytes32)"))));
-        assertEq(bytes32(WoCoTicketLedger.batchClaimFor.selector), bytes32(bytes4(keccak256("batchClaimFor(bytes32,address[],bytes32)"))));
+        assertEq(bytes32(WoCoTicketLedger.claimFor.selector),      bytes32(bytes4(keccak256("claimFor(bytes32,address,bytes32,bytes32)"))));
+        assertEq(bytes32(WoCoTicketLedger.batchClaimFor.selector), bytes32(bytes4(keccak256("batchClaimFor(bytes32,address[],bytes32,bytes32)"))));
         assertEq(bytes32(WoCoTicketLedger.getSlotData.selector),   bytes32(bytes4(keccak256("getSlotData(bytes32,uint256)"))));
         assertEq(bytes32(WoCoTicketLedger.remaining.selector),     bytes32(bytes4(keccak256("remaining(bytes32)"))));
         assertEq(bytes32(WoCoTicketLedger.EventNotFound.selector), bytes32(bytes4(keccak256("EventNotFound()"))));
@@ -848,7 +851,7 @@ contract WoCoTicketLedgerTest is Test {
         vm.warp(uint256(END_TS) - 1);
 
         vm.prank(sponsor);
-        assertEq(ledger.claimFor(eventId, buyer, bytes32(0)), 0);
+        assertEq(ledger.claimFor(eventId, buyer, bytes32(0), ROOT), 0);
     }
 
     /// Pins the documented scope of the guarantee: registration is
@@ -902,7 +905,7 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 eventId = _register();
 
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, keccak256("real-order"));
+        ledger.claimFor(eventId, buyer, keccak256("real-order"), ROOT);
         (, address claimer0, bytes32 ref0) = ledger.getSlotData(eventId, 0);
         assertEq(claimer0, sponsor, "precondition: batch 0 has a non-zero claimer");
         assertEq(ref0, keccak256("real-order"), "precondition: batch 0 has a non-zero orderRef");
@@ -940,7 +943,7 @@ contract WoCoTicketLedgerTest is Test {
     function _claimOne() internal returns (bytes32 eventId, uint256 slot) {
         eventId = _register();
         vm.prank(sponsor);
-        slot = ledger.claimFor(eventId, buyer, keccak256("stripe-ref"));
+        slot = ledger.claimFor(eventId, buyer, keccak256("stripe-ref"), ROOT);
     }
 
     function test_TransferSlot_OwnerCanMoveIt() public {
@@ -970,9 +973,9 @@ contract WoCoTicketLedgerTest is Test {
         bytes32 refB = keccak256("order-B");
 
         vm.prank(sponsor);
-        uint256 slotA = ledger.claimFor(eventId, buyer, refA);
+        uint256 slotA = ledger.claimFor(eventId, buyer, refA, ROOT);
         vm.prank(sponsor);
-        uint256 slotB = ledger.claimFor(eventId, buyer, refB);
+        uint256 slotB = ledger.claimFor(eventId, buyer, refB, ROOT);
 
         assertTrue(slotB != 0, "second slot must not be batch 0, or this test is vacuous");
         (, address claimerBefore, bytes32 orderRefBefore) = ledger.getSlotData(eventId, slotB);

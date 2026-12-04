@@ -32,6 +32,11 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         (uint32 perHour, , ) = ledger.sponsorMintAllowance(sponsor);
         assertEq(perHour, 1_000);
         assertFalse(ledger.authorisedSponsors(vm.addr(SCRIPT_DEPLOYER_PK)), "the deployer holds no role");
+        // The app takes its domain from the deployment record and checks it
+        // against this: version 3's, never version 2's.
+        (, string memory name, string memory version,,,,) = ledger.eip712Domain();
+        assertEq(name, "WoCoTicketLedger");
+        assertEq(version, "3");
     }
 
     function test_Refuses_UnlimitedForTheFirstSponsor() public {

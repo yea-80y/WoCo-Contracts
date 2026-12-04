@@ -28,16 +28,26 @@ import {WoCoTicketLedger} from "../src/WoCoTicketLedger.sol";
  * VERSION 2 adds moving parts, each with its own rule here: supply moves only
  * through `setSupply`, never below the slots minted and never above the
  * registered supply; the cutoff moves only later, only while open and at most
- * `MAX_SALES_EXTENSION` ahead of now; and a slot is re-pointed by `reissue`
- * only if it was minted bearer and no holder has moved it, in place (no slot
- * minted, no supply used), and never after `disableBearerMints`. Terms change
- * only on the ORGANISER's authority: its account or its current key, sending
- * the call or signing it for any submitter; never a stranger, a sponsor that
- * is not the organiser, a key it rotated away from, or a spent signature. The
- * key moves only by the organiser's account (`setOrganiserKey`). On a SEATED
- * event no seat is ever held by two tickets, the seat bitmap is exactly the
- * seats tickets hold, and a seat moves only on the organiser key's consent
- * (plus the holder's, through `reseat`).
+ * `MAX_SALES_EXTENSION` ahead of now. Terms change only on the ORGANISER's
+ * authority: its account or its current key, sending the call or signing it
+ * for any submitter; never a stranger, a sponsor that is not the organiser, a
+ * key it rotated away from, or a spent signature. The key moves only by the
+ * organiser's account (`setOrganiserKey`). On a SEATED event no seat is ever
+ * held by two tickets, the seat bitmap is exactly the seats tickets hold, and
+ * a seat moves only on the organiser's consent (plus the holder's, through
+ * `reseat`), sent or signed.
+ *
+ * VERSION 3 replaces the platform's `reissue` with the ORGANISER's
+ * replacement, by four roads (its account, its key, its key's signature, a
+ * delegate's standing approval within budget and ceiling): a slot is swapped
+ * only if it was minted bearer and is not held, in place (no slot minted, no
+ * supply used), before the end, never cancelled, never after
+ * `disableBearerMints`, and never by anyone else. A CARD ticket nobody has
+ * handed over is locked: no transfer path and no holder half of a seat move
+ * reaches it (the locked-key rule), so a bearer slot is held EXACTLY when the
+ * note handed it over, and the note lands only after the end, never on a
+ * cancelled event, and only to the holder the receipt fingerprint names.
+ * Every claimed slot carries a fingerprint.
  *
  * WHAT THIS CAMPAIGN DOES NOT COVER: the handler never calls
  * `forceCancelEvent`, `addSponsor`/`removeSponsor`, or `setDisputeAuthority`,
@@ -110,21 +120,73 @@ contract LedgerHandler is Test {
 
     address internal ledgerOwner;
     mapping(bytes32 => mapping(uint256 => bool)) public seenBearer;
-    /// A slot its holder has moved at least once: out of `reissue`'s reach.
+    /// A slot a holder has moved, or the note handed over: `held`. Out of
+    /// replacement's reach.
     mapping(bytes32 => mapping(uint256 => bool)) public seenMoved;
     bytes32[] internal bearerSlotEvent;
     uint256[] internal bearerSlotIndex;
 
-    uint256 public reissuesMade;
-    uint256 public ineligibleReissueAttempts;
     uint256 public supplySets;
     uint256 public cutoffExtensions;
     bool public bearerMintsSeenDisabled;
-    /// Set if a reissue or bearer mint landed that the rules forbid: a
-    /// non-bearer or moved slot re-pointed, or either after the off switch.
-    bool public forbiddenReissue;
-    /// Set if a reissue minted a slot (moved `nextSlot`).
-    bool public reissueUsedASeat;
+
+    // ── version 3 ─────────────────────────────────────────────────────────────
+
+    /// Any non-zero fingerprint, for the mints that are not about it: a sale
+    /// without receipts, whose root no list hashes to.
+    bytes32 internal constant ROOT = keccak256("holding-root");
+    bytes32 internal constant LEAF_TAG = keccak256("woco/holding/v1/leaf");
+    /// The delegate the handler approves, and one it retires to prove the
+    /// retirement holds.
+    address public constant DELEGATE = address(0xDE1E);
+    address public constant RETIRED_DELEGATE = address(0xDE1F);
+
+    /// Replacements landed, by road: the organiser's account, its key
+    /// sending, its key's signature, a delegate's approval.
+    uint256 public accountReplacements;
+    uint256 public keyReplacements;
+    uint256 public signedReplacements;
+    uint256 public approvedReplacements;
+    uint256 public ineligibleReplacementAttempts;
+    uint256 public unauthorisedReplacementAttempts;
+    /// The delegate's replacements landed per event: `replacementsUsed` must
+    /// equal it.
+    mapping(bytes32 => uint256) public approvedUsed;
+    /// Set if a replacement or bearer mint landed that the rules forbid: a
+    /// non-bearer or held slot swapped, or either after the off switch, the
+    /// end, or a cancel.
+    bool public forbiddenReplacement;
+    /// Set if a replacement minted a slot (moved `nextSlot`).
+    bool public replacementUsedASeat;
+    /// Set if a replacement landed without the organiser's authority.
+    bool public unauthorisedReplacementLanded;
+
+    /// The slot leaf each slot must carry (zero = none), as replacements set it.
+    mapping(bytes32 => mapping(uint256 => bytes32)) public seenLeaf;
+    /// Slots the note handed over.
+    mapping(bytes32 => mapping(uint256 => bool)) public seenHandedOver;
+    uint256 public notesMade;
+    uint256 public unauthorisedNoteAttempts;
+    /// Set if a note landed that the rules forbid: before the end, on a
+    /// cancelled event, or to anyone the fingerprint does not name.
+    bool public noteRuleBroken;
+    uint256 public lockedKeyAttempts;
+    /// Set if an unheld card ticket moved by a transfer or a holder half.
+    bool public lockedKeyBroken;
+    uint256 public directReseats;
+
+    /// A card ticket sold WITH receipts: what its buyer's receipt holds.
+    /// `noteFirst` is the batch's first slot + 1 (0 = not such a slot).
+    mapping(bytes32 => mapping(uint256 => uint256)) internal noteFirst;
+    mapping(bytes32 => mapping(uint256 => address)) internal noteHolder;
+    mapping(bytes32 => mapping(uint256 => address)) internal noteAnswer;
+    mapping(bytes32 => mapping(uint256 => bytes32)) internal noteNk;
+    /// The batch's leaves, by event and first slot.
+    mapping(bytes32 => mapping(uint256 => bytes32[])) internal noteLeaves;
+    /// The batch roots the handler computed, by event and first slot.
+    mapping(bytes32 => mapping(uint256 => bytes32)) public noteRoot;
+    bytes32[] internal noteSlotEvent;
+    uint256[] internal noteSlotIndex;
     /// Set if the cutoff ever moved earlier.
     bool public cutoffMovedEarlier;
     /// Attempts at terms version 2 forbids (audit 1059): supply above the
@@ -284,7 +346,7 @@ contract LedgerHandler is Test {
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
         if (owner == address(0)) owner = address(0x1);
 
-        try ledger.claimFor(id, owner, orderRef) returns (uint256 slot) {
+        try ledger.claimFor(id, owner, orderRef, ROOT) returns (uint256 slot) {
             if (seated[id]) seatRuleBroken = true;
             _recordSlot(id, slot, owner);
         } catch {
@@ -300,7 +362,7 @@ contract LedgerHandler is Test {
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
         address actor = vm.addr(actorKeys[bound(actorSeed, 0, actorKeys.length - 1)]);
 
-        try ledger.claimFor(id, actor, orderRef) returns (uint256 slot) {
+        try ledger.claimFor(id, actor, orderRef, ROOT) returns (uint256 slot) {
             if (seated[id]) seatRuleBroken = true;
             _recordSlot(id, slot, actor);
             actorSlotEvent.push(id);
@@ -319,7 +381,7 @@ contract LedgerHandler is Test {
         address[] memory owners = new address[](count);
         for (uint256 i; i < count; ++i) owners[i] = owner;
 
-        try ledger.batchClaimFor(id, owners, orderRef) returns (uint256 first) {
+        try ledger.batchClaimFor(id, owners, orderRef, ROOT) returns (uint256 first) {
             if (seated[id]) seatRuleBroken = true;
             for (uint256 i; i < count; ++i) _recordSlot(id, first + i, owner);
         } catch {
@@ -337,8 +399,11 @@ contract LedgerHandler is Test {
         address current = seenSlotOwner[id][slot];
         if (newOwner == address(0) || newOwner == current) return;
 
+        // A card ticket nobody has handed over: its holder's own call must fail.
+        bool locked = seenBearer[id][slot] && !seenMoved[id][slot];
         vm.prank(current);
         try ledger.transferSlot(id, slot, newOwner) {
+            if (locked) lockedKeyBroken = true;
             seenSlotOwner[id][slot] = newOwner;
             seenMoved[id][slot] = true;
             transfersMade++;
@@ -383,8 +448,10 @@ contract LedgerHandler is Test {
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _sign(key, ledger.transferSlotDigest(id, slot, to, deadline));
 
+        bool locked = seenBearer[id][slot] && !seenMoved[id][slot];
         vm.prank(submitter);
         try ledger.transferSlotWithSignature(id, slot, to, deadline, sig) {
+            if (locked) lockedKeyBroken = true;
             seenSlotOwner[id][slot] = to;
             seenMoved[id][slot] = true;
             signedTransfersMade++;
@@ -459,7 +526,7 @@ contract LedgerHandler is Test {
             id = _openGaEvent(pick);
             key = actorKeys[bound(toSeed, 0, actorKeys.length - 1)];
             from = vm.addr(key);
-            try ledger.claimFor(id, from, bytes32(uint256(19))) returns (uint256 s) {
+            try ledger.claimFor(id, from, bytes32(uint256(19)), ROOT) returns (uint256 s) {
                 _recordSlot(id, s, from);
                 actorSlotEvent.push(id);
                 actorSlotIndex.push(s);
@@ -511,8 +578,8 @@ contract LedgerHandler is Test {
         address[] memory owners = new address[](count);
         for (uint256 i; i < count; ++i) owners[i] = owner;
 
-        try ledger.batchClaimBearer(id, owners, orderRef) returns (uint256 first) {
-            if (bearerMintsSeenDisabled) forbiddenReissue = true;
+        try ledger.batchClaimBearer(id, owners, orderRef, ROOT) returns (uint256 first) {
+            if (bearerMintsSeenDisabled) forbiddenReplacement = true;
             if (seated[id]) seatRuleBroken = true;
             for (uint256 i; i < count; ++i) _recordBearer(id, first + i, owner);
         } catch {
@@ -520,61 +587,200 @@ contract LedgerHandler is Test {
         }
     }
 
-    /// Reissue one bearer slot. The pick must be reissuable NOW (not moved, its
-    /// event still on sale); when it is not, a bearer slot is minted on an open
-    /// event first, in this same call, so the campaign never starves of
-    /// reissues once warps and cancels have closed the early events (the #18
-    /// lesson: a precondition built by other random actions may never exist).
-    function reissue(uint256 eventIndex, uint256 pick, address newOwner) external {
-        if (eventIds.length == 0) return;
-        bytes32 id;
-        uint256 slot;
-        bool found;
+    // ── version 3: replacement ────────────────────────────────────────────────
+
+    /// A card ticket a replacement may take NOW: not held, its event open and
+    /// not cancelled, the off switch not thrown. The pick if it is one, else
+    /// one minted to an actor key on an open GA event in this same call, so the
+    /// campaign never starves once warps and cancels have closed the early
+    /// events (the #18 lesson: a precondition built by other random actions
+    /// may never exist). `ok` is false only when that cannot be done.
+    function _replaceable(uint256 eventIndex, uint256 pick) internal returns (bytes32 id, uint256 slot, bool ok) {
+        if (bearerMintsSeenDisabled) return (id, slot, false);
         if (bearerSlotEvent.length > 0) {
             uint256 i = bound(pick, 0, bearerSlotEvent.length - 1);
             id = bearerSlotEvent[i];
             slot = bearerSlotIndex[i];
-            (uint64 endTs, bool cancelled) = ledger.getEventStatus(id);
-            found = !seenMoved[id][slot] && !cancelled && block.timestamp < endTs;
+            if (!seenMoved[id][slot] && _open(id)) return (id, slot, true);
         }
-        if (!found) {
-            id = _openGaEvent(eventIndex);
-            address[] memory one = new address[](1);
-            one[0] = address(0x3);
-            try ledger.batchClaimBearer(id, one, bytes32(uint256(5))) returns (uint256 first) {
-                if (bearerMintsSeenDisabled) forbiddenReissue = true;
-                _recordBearer(id, first, address(0x3));
-                slot = first;
-            } catch {
-                return;
-            }
+        id = _openGaEvent(eventIndex);
+        (slot, ok) = _mintBearerTo(id, vm.addr(actorKeys[bound(pick, 0, actorKeys.length - 1)]));
+    }
+
+    function _mintBearerTo(bytes32 id, address to) internal returns (uint256 slot, bool ok) {
+        address[] memory one = new address[](1);
+        one[0] = to;
+        try ledger.batchClaimBearer(id, one, bytes32(uint256(5)), ROOT) returns (uint256 first) {
+            _recordBearer(id, first, to);
+            return (first, true);
+        } catch {}
+    }
+
+    function _open(bytes32 id) internal view returns (bool) {
+        (uint64 endTs, bool cancelled) = ledger.getEventStatus(id);
+        return !cancelled && block.timestamp < endTs;
+    }
+
+    /// Whether the delegate may make one more replacement on `id`: the total
+    /// stays within `REPLACE_CEILING_PERCENT`% of the tickets minted, at least 1.
+    function _delegateHasRoom(bytes32 id) internal view returns (bool) {
+        (, uint64 minted, , ) = ledger.getEvent(id);
+        uint256 ceiling = uint256(minted) * ledger.REPLACE_CEILING_PERCENT() / 100;
+        if (ceiling == 0) ceiling = 1;
+        return ledger.replacementsUsed(id, DELEGATE) + 1 <= ceiling;
+    }
+
+    function _one(uint256 slot, address from, uint256 epoch, address to, bytes32 leaf)
+        internal
+        pure
+        returns (WoCoTicketLedger.Replacement[] memory items)
+    {
+        items = new WoCoTicketLedger.Replacement[](1);
+        items[0] = WoCoTicketLedger.Replacement({slot: slot, from: from, epoch: epoch, to: to, leaf: leaf});
+    }
+
+    /// A standing approval for `delegate`, signed by `key`, issued now.
+    function _approval(uint256 key, bytes32 id, address delegate, uint32 budget)
+        internal
+        view
+        returns (WoCoTicketLedger.ReplaceApprovalTerms memory terms, bytes memory sig)
+    {
+        terms = WoCoTicketLedger.ReplaceApprovalTerms({
+            budget: budget,
+            issuedAt: block.timestamp,
+            deadline: block.timestamp + 30 days
+        });
+        sig = _sign(key, ledger.replaceApprovalDigest(id, delegate, budget, terms.issuedAt, terms.deadline));
+    }
+
+    /// Swap one card ticket on the organiser's authority, by the road `road`
+    /// picks: its account, its key sending, its key's signature handed in by
+    /// anyone, or the delegate's standing approval. Half the time to a
+    /// corrected buyer (a new slot leaf the note then follows); otherwise the
+    /// fingerprint stays. The new key is an actor key, so a note can follow.
+    function replace(uint256 eventIndex, uint256 pick, uint256 road, uint256 toSeed) external {
+        if (eventIds.length == 0) return;
+        (bytes32 id, uint256 slot, bool ok) = _replaceable(eventIndex, pick);
+        if (!ok) return;
+        uint256 r = road % 4;
+        // The approval road on an event where the delegate has used its
+        // ceiling: a fresh event in this same call.
+        if (r == 3 && !_delegateHasRoom(id)) {
+            id = _registerFresh(address(this));
+            (slot, ok) = _mintBearerTo(id, vm.addr(actorKeys[0]));
+            if (!ok) return;
         }
-
-        address current = seenSlotOwner[id][slot];
-        if (newOwner == address(0) || newOwner == address(ledger)) newOwner = address(0x2);
-        if (newOwner == current) newOwner = current == address(0x4) ? address(0x5) : address(0x4);
-
+        (address to, bytes32 leaf) = _swapTarget(id, slot, toSeed);
         (, uint64 nextBefore, , ) = ledger.getEvent(id);
-        uint256[] memory slots = new uint256[](1);
-        slots[0] = slot;
-        address[] memory owners = new address[](1);
-        owners[0] = newOwner;
-        try ledger.reissue(id, slots, owners) {
-            if (bearerMintsSeenDisabled || seenMoved[id][slot] || !seenBearer[id][slot]) forbiddenReissue = true;
-            (, uint64 nextAfter, , ) = ledger.getEvent(id);
-            if (nextAfter != nextBefore) reissueUsedASeat = true;
-            seenSlotOwner[id][slot] = newOwner;
-            reissuesMade++;
-        } catch {
-            // See claimFor.
+        if (!_replaceBy(r, id, slot, to, leaf, toSeed)) return;
+
+        (, uint64 nextAfter, , ) = ledger.getEvent(id);
+        if (nextAfter != nextBefore) replacementUsedASeat = true;
+        // `_replaceable` chose a slot within reach; the call must not have
+        // landed on anything else.
+        if (bearerMintsSeenDisabled || seenMoved[id][slot] || !seenBearer[id][slot] || !_open(id)) {
+            forbiddenReplacement = true;
+        }
+        seenSlotOwner[id][slot] = to;
+        if (leaf != bytes32(0)) _correctBuyer(id, slot, toSeed);
+    }
+
+    /// The new key, and (when `toSeed`'s bit 8 is set) a corrected buyer's
+    /// leaf. The new key is never the slot's owner or the buyer the note
+    /// would deliver to, so a later note is never to its own holder.
+    function _swapTarget(bytes32 id, uint256 slot, uint256 toSeed) internal view returns (address to, bytes32 leaf) {
+        address current = seenSlotOwner[id][slot];
+        bool corrected = (toSeed >> 8) & 1 == 1;
+        address buyer = corrected ? _correctedHolder(toSeed) : noteHolder[id][slot];
+        uint256 k = bound(toSeed, 0, actorKeys.length - 1);
+        for (uint256 j; j < actorKeys.length; ++j) {
+            to = vm.addr(actorKeys[(k + j) % actorKeys.length]);
+            if (to != current && to != buyer) break;
+        }
+        if (corrected) {
+            leaf = keccak256(abi.encode(LEAF_TAG, buyer, _correctedAnswer(id, slot, toSeed), _correctedNk(id, slot, toSeed)));
         }
     }
 
-    /// Reissue a slot the rules put out of reach: minted non-bearer, moved by
-    /// its holder, or anything after the off switch. Must always revert. When
-    /// the pick is not out of reach, a non-bearer slot is minted on an open
-    /// event in this same call, so the witness never starves (seed 0x1 did).
-    function reissueIneligible(uint256 eventIndex, uint256 slotSeed, address newOwner) external {
+    function _correctedHolder(uint256 toSeed) internal view returns (address) {
+        return vm.addr(actorKeys[(toSeed >> 16) % actorKeys.length]);
+    }
+
+    function _correctedAnswer(bytes32 id, uint256 slot, uint256 toSeed) internal pure returns (address) {
+        return address(uint160(uint256(keccak256(abi.encode("corrected-answer", id, slot, toSeed)))));
+    }
+
+    function _correctedNk(bytes32 id, uint256 slot, uint256 toSeed) internal pure returns (bytes32) {
+        return keccak256(abi.encode("corrected-nk", id, slot, toSeed));
+    }
+
+    /// Record a corrected buyer: the slot leaf the replacement stored, and what
+    /// the new buyer's receipt holds. The slot is deliverable from now on.
+    function _correctBuyer(bytes32 id, uint256 slot, uint256 toSeed) internal {
+        address buyer = _correctedHolder(toSeed);
+        address answer = _correctedAnswer(id, slot, toSeed);
+        bytes32 nk = _correctedNk(id, slot, toSeed);
+        seenLeaf[id][slot] = keccak256(abi.encode(LEAF_TAG, buyer, answer, nk));
+        if (noteFirst[id][slot] == 0 && noteHolder[id][slot] == address(0)) {
+            noteSlotEvent.push(id);
+            noteSlotIndex.push(slot);
+        }
+        noteHolder[id][slot] = buyer;
+        noteAnswer[id][slot] = answer;
+        noteNk[id][slot] = nk;
+    }
+
+    function _replaceBy(uint256 r, bytes32 id, uint256 slot, address to, bytes32 leaf, uint256 seed)
+        internal
+        returns (bool landed)
+    {
+        if (r == 2) {
+            uint256 issued = block.timestamp;
+            uint256 deadline = block.timestamp + 1 hours;
+            bytes memory sig =
+                _sign(keyOf[expectedKey[id]], ledger.replaceSlotDigest(id, slot, to, leaf, issued, deadline));
+            vm.prank(address(uint160(seed)) == address(0) ? address(0xCAFE) : address(uint160(seed)));
+            try ledger.replaceWithSignature(id, slot, to, leaf, issued, deadline, sig) {
+                signedReplacements++;
+                return true;
+            } catch {
+                return false;
+            }
+        }
+        WoCoTicketLedger.Replacement[] memory items =
+            _one(slot, seenSlotOwner[id][slot], ledger.slotEpochs(id, slot), to, leaf);
+        if (r == 3) {
+            uint256 used = ledger.replacementsUsed(id, DELEGATE);
+            // forge-lint: disable-next-line(unsafe-typecast)
+            uint32 budget = uint32(bound(seed, used + 1, used + 50));
+            (WoCoTicketLedger.ReplaceApprovalTerms memory terms, bytes memory sig) =
+                _approval(keyOf[expectedKey[id]], id, DELEGATE, budget);
+            vm.prank(DELEGATE);
+            try ledger.replaceApproved(id, items, terms, sig) {
+                approvedReplacements++;
+                approvedUsed[id]++;
+                return true;
+            } catch {
+                return false;
+            }
+        }
+        vm.prank(r == 0 ? stamped[id].organiser : expectedKey[id]);
+        try ledger.replace(id, items) {
+            if (r == 0) accountReplacements++;
+            else keyReplacements++;
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /// A replacement the rules put out of reach, sent by the organiser's own
+    /// account and bound to the slot as it is, so the rules are the only thing
+    /// that can refuse it: a ticket minted to a key someone keeps, a held one,
+    /// one on an ended or cancelled event, anything after the off switch. Must
+    /// always revert. When the pick is within reach, a ticket minted to a key
+    /// someone keeps is minted on an open event in this same call.
+    function replaceIneligible(uint256 eventIndex, uint256 slotSeed, address to) external {
         if (eventIds.length == 0) return;
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
         uint256 count = seenSlotCount[id];
@@ -582,26 +788,455 @@ contract LedgerHandler is Test {
         bool eligible = true;
         if (count > 0) {
             slot = bound(slotSeed, 0, count - 1);
-            eligible = seenBearer[id][slot] && !seenMoved[id][slot] && !bearerMintsSeenDisabled;
+            eligible = seenSlotOwner[id][slot] == address(0)
+                || (seenBearer[id][slot] && !seenMoved[id][slot] && !bearerMintsSeenDisabled && _open(id));
         }
         if (eligible) {
             id = _openGaEvent(eventIndex);
-            try ledger.claimFor(id, address(0x3), bytes32(uint256(6))) returns (uint256 s) {
+            try ledger.claimFor(id, address(0x3), bytes32(uint256(6)), ROOT) returns (uint256 s) {
                 _recordSlot(id, s, address(0x3));
                 slot = s;
             } catch {
                 return;
             }
         }
-        if (newOwner == address(0)) newOwner = address(0x2);
+        address current = seenSlotOwner[id][slot];
+        if (to == address(0) || to == address(ledger) || to == current) {
+            to = current == address(0x4) ? address(0x5) : address(0x4);
+        }
+        WoCoTicketLedger.Replacement[] memory items =
+            _one(slot, current, ledger.slotEpochs(id, slot), to, bytes32(0));
+        ineligibleReplacementAttempts++;
+        vm.prank(stamped[id].organiser);
+        try ledger.replace(id, items) {
+            forbiddenReplacement = true;
+        } catch {}
+    }
 
-        uint256[] memory slots = new uint256[](1);
-        slots[0] = slot;
-        address[] memory owners = new address[](1);
-        owners[0] = newOwner;
-        ineligibleReissueAttempts++;
-        try ledger.reissue(id, slots, owners) {
-            forbiddenReissue = true;
+    /// A replacement of a ticket within reach, WITHOUT the organiser's
+    /// authority, each road with one thing wrong: a stranger sending it, a
+    /// signature from a key not the event's, an approval signed by one, an
+    /// approval for a retired delegate, the delegate past its budget, or a call
+    /// bound to an owner or epoch the slot does not have. Must always revert.
+    function replaceUnauthorised(uint256 eventIndex, uint256 pick, uint256 road, address caller) external {
+        if (eventIds.length == 0) return;
+        (bytes32 id, uint256 slot, bool ok) = _replaceable(eventIndex, pick);
+        if (!ok) return;
+        address current = seenSlotOwner[id][slot];
+        address to = current == address(0x4) ? address(0x5) : address(0x4);
+        uint256 epoch = ledger.slotEpochs(id, slot);
+        uint256 r = road % 6;
+        unauthorisedReplacementAttempts++;
+        bool landed;
+        if (r == 0) {
+            if (caller == stamped[id].organiser || caller == expectedKey[id]) caller = address(0xBAD);
+            WoCoTicketLedger.Replacement[] memory items = _one(slot, current, epoch, to, bytes32(0));
+            vm.prank(caller);
+            try ledger.replace(id, items) {
+                landed = true;
+            } catch {}
+        } else if (r == 1) {
+            uint256 deadline = block.timestamp + 1 hours;
+            // An actor key: never an organiser key here.
+            bytes memory sig = _sign(
+                actorKeys[bound(pick, 0, actorKeys.length - 1)],
+                ledger.replaceSlotDigest(id, slot, to, bytes32(0), block.timestamp, deadline)
+            );
+            try ledger.replaceWithSignature(id, slot, to, bytes32(0), block.timestamp, deadline, sig) {
+                landed = true;
+            } catch {}
+        } else if (r == 5) {
+            // Bound to another owner, or to the epoch before or after.
+            WoCoTicketLedger.Replacement[] memory items = pick % 2 == 0
+                ? _one(slot, address(0xF00), epoch, to, bytes32(0))
+                : _one(slot, current, epoch == 0 ? 1 : epoch - 1, to, bytes32(0));
+            vm.prank(stamped[id].organiser);
+            try ledger.replace(id, items) {
+                landed = true;
+            } catch {}
+        } else {
+            landed = _approvedUnauthorised(r, id, _one(slot, current, epoch, to, bytes32(0)), pick);
+        }
+        if (landed) unauthorisedReplacementLanded = true;
+    }
+
+    /// `replaceUnauthorised`'s approval roads: 2 signed by a key not the
+    /// event's, 3 for a retired delegate, 4 the delegate past its budget.
+    function _approvedUnauthorised(
+        uint256 r,
+        bytes32 id,
+        WoCoTicketLedger.Replacement[] memory items,
+        uint256 pick
+    ) internal returns (bool landed) {
+        address delegate = DELEGATE;
+        uint256 key = keyOf[expectedKey[id]];
+        uint32 budget = 1000;
+        if (r == 2) {
+            key = actorKeys[bound(pick, 0, actorKeys.length - 1)];
+        } else if (r == 3) {
+            delegate = RETIRED_DELEGATE;
+            if (!ledger.retiredDelegates(RETIRED_DELEGATE)) {
+                vm.prank(RETIRED_DELEGATE);
+                ledger.retireDelegate(RETIRED_DELEGATE);
+            }
+        } else {
+            // forge-lint: disable-next-line(unsafe-typecast)
+            budget = uint32(ledger.replacementsUsed(id, DELEGATE));
+        }
+        (WoCoTicketLedger.ReplaceApprovalTerms memory terms, bytes memory sig) = _approval(key, id, delegate, budget);
+        vm.prank(delegate);
+        try ledger.replaceApproved(id, items, terms, sig) {
+            landed = true;
+        } catch {}
+    }
+
+    // ── version 3: the locked key and the note ────────────────────────────────
+
+    /// A card ticket nobody has handed over, moved by its own key: by
+    /// `transferSlot`, by a signed transfer, or by the holder's half of a seat
+    /// move (signed, or sent by the organiser's account). Must always revert:
+    /// the locked-key rule. The seat roads use an open seated event, so the
+    /// lock is the only thing that can refuse them.
+    function lockedBearerMove(uint256 pick, uint256 road, uint256 seatSeed) external {
+        uint256 r = road % 4;
+        (bytes32 id, uint256 slot, bool ok) = _lockedSlot(pick, r >= 2, seatSeed);
+        if (!ok) return;
+        address owner = seenSlotOwner[id][slot];
+        uint256 key = keyOf[owner];
+        address to = vm.addr(actorKeys[(bound(pick, 0, actorKeys.length - 1) + 1) % actorKeys.length]);
+        if (to == owner) to = address(0x4);
+        bool landed;
+        if (r == 0) {
+            lockedKeyAttempts++;
+            vm.prank(owner);
+            try ledger.transferSlot(id, slot, to) {
+                landed = true;
+            } catch {}
+        } else if (r == 1) {
+            lockedKeyAttempts++;
+            uint256 deadline = block.timestamp + 1 hours;
+            bytes memory sig = _sign(key, ledger.transferSlotDigest(id, slot, to, deadline));
+            try ledger.transferSlotWithSignature(id, slot, to, deadline, sig) {
+                landed = true;
+            } catch {}
+        } else {
+            landed = _lockedReseat(id, slot, key, seatSeed, r == 3);
+        }
+        if (landed) lockedKeyBroken = true;
+    }
+
+    function _lockedReseat(bytes32 id, uint256 slot, uint256 key, uint256 seatSeed, bool direct)
+        internal
+        returns (bool landed)
+    {
+        uint256 toSeat = _freeSeat(id, seatSeed);
+        if (toSeat == type(uint256).max) return false;
+        lockedKeyAttempts++;
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 digest = ledger.reseatDigest(id, slot, toSeat, block.timestamp, deadline);
+        bytes memory h = _sign(key, digest);
+        if (direct) {
+            vm.prank(stamped[id].organiser);
+            try ledger.reseat(id, slot, toSeat, block.timestamp, deadline, h) {
+                landed = true;
+            } catch {}
+        } else {
+            bytes memory o = _sign(keyOf[expectedKey[id]], digest);
+            try ledger.reseatWithSignature(id, slot, toSeat, block.timestamp, deadline, o, h) {
+                landed = true;
+            } catch {}
+        }
+    }
+
+    /// An unheld card ticket whose key the handler holds: the pick if it is
+    /// one (on an open seated event for the seat roads), else one minted in
+    /// this same call, unless the off switch is thrown.
+    function _lockedSlot(uint256 pick, bool seatRoad, uint256 seatSeed)
+        internal
+        returns (bytes32 id, uint256 slot, bool ok)
+    {
+        if (bearerSlotEvent.length > 0) {
+            uint256 i = bound(pick, 0, bearerSlotEvent.length - 1);
+            id = bearerSlotEvent[i];
+            slot = bearerSlotIndex[i];
+            ok = !seenMoved[id][slot] && keyOf[seenSlotOwner[id][slot]] != 0;
+            if (seatRoad) ok = ok && seated[id] && _open(id);
+            if (ok) return (id, slot, true);
+        }
+        if (bearerMintsSeenDisabled || eventIds.length == 0) return (id, slot, false);
+        address owner = vm.addr(actorKeys[bound(pick, 0, actorKeys.length - 1)]);
+        if (!seatRoad) {
+            id = _openGaEvent(pick);
+            (slot, ok) = _mintBearerTo(id, owner);
+            return (id, slot, ok);
+        }
+        id = _openSeated(pick);
+        uint256 seat = _freeSeat(id, seatSeed + 3);
+        if (seat == type(uint256).max) return (id, slot, false);
+        address[] memory one = new address[](1);
+        one[0] = owner;
+        uint256[] memory seats = new uint256[](1);
+        seats[0] = seat;
+        try ledger.batchClaimSeatsBearer(id, one, seats, bytes32(uint256(22)), ROOT) returns (uint256 f) {
+            _recordBearer(id, f, owner);
+            seenSeat[id][f] = seat + 1;
+            actorSeatEvent.push(id);
+            actorSeatSlot.push(f);
+            return (id, f, true);
+        } catch {
+            return (id, slot, false);
+        }
+    }
+
+    /// Card tickets sold WITH receipts on an open GA event: a bearer batch to
+    /// one-off keys the handler holds, under the root of leaves it computed,
+    /// so the note has something to deliver.
+    function claimBearerWithReceipts(uint256 eventIndex, uint256 n, uint256 seed) external {
+        if (eventIds.length == 0 || bearerMintsSeenDisabled) return;
+        _mintWithReceipts(_openGaEvent(eventIndex), bound(n, 1, 4), seed);
+    }
+
+    /// Slot `first + i` goes to one-off key `(seed + i) % 4`; its buyer's
+    /// holder key is the next actor key, so a note is never to its own holder.
+    /// Mints are contiguous, so the batch's first slot is the count minted.
+    function _mintWithReceipts(bytes32 id, uint256 count, uint256 seed) internal returns (uint256 first, bool ok) {
+        (uint64 supply, uint64 minted, , ) = ledger.getEvent(id);
+        if (minted + count > supply) count = supply - minted;
+        if (count == 0) return (0, false);
+        address[] memory owners = new address[](count);
+        bytes32[] memory leaves = new bytes32[](count);
+        for (uint256 i; i < count; ++i) {
+            owners[i] = vm.addr(actorKeys[(seed + i) % actorKeys.length]);
+            (address h, address a, bytes32 nk) = _receipt(id, minted + i, seed + i, seed);
+            leaves[i] = keccak256(abi.encode(LEAF_TAG, h, a, nk));
+        }
+        bytes32 root = keccak256(abi.encodePacked(leaves));
+        try ledger.batchClaimBearer(id, owners, bytes32(uint256(20)), root) returns (uint256 f) {
+            first = f;
+        } catch {
+            return (0, false);
+        }
+        noteRoot[id][first] = root;
+        for (uint256 i; i < count; ++i) {
+            _recordBearer(id, first + i, owners[i]);
+            _storeReceipt(id, first, i, seed);
+            noteLeaves[id][first].push(leaves[i]);
+        }
+        ok = true;
+    }
+
+    function _storeReceipt(bytes32 id, uint256 first, uint256 i, uint256 seed) internal {
+        uint256 s = first + i;
+        (address h, address a, bytes32 nk) = _receipt(id, s, seed + i, seed);
+        noteHolder[id][s] = h;
+        noteAnswer[id][s] = a;
+        noteNk[id][s] = nk;
+        noteFirst[id][s] = first + 1;
+        noteSlotEvent.push(id);
+        noteSlotIndex.push(s);
+    }
+
+    /// What slot `s`'s buyer's receipt holds: the holder key (the actor key
+    /// after one-off key `k`), the ticket's answer key and the order's
+    /// nullifier-key commitment.
+    function _receipt(bytes32 id, uint256 s, uint256 k, uint256 seed)
+        internal
+        view
+        returns (address holder, address answer, bytes32 nk)
+    {
+        holder = vm.addr(actorKeys[(k + 1) % actorKeys.length]);
+        answer = address(uint160(uint256(keccak256(abi.encode("answer", id, s, seed)))));
+        nk = keccak256(abi.encode("nk", id, s, seed));
+    }
+
+    /// A GA event the handler organises, ending one second from now.
+    function _registerEnding() internal returns (bytes32 id) {
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 end = uint64(block.timestamp + 1);
+        bytes32 manifest = bytes32(uint256(21));
+        address key = vm.addr(orgKeys[0]);
+        id = ledger.registerEvent(address(this), key, 10, manifest, end);
+        _track(id, 10, end, address(this), manifest, key, false);
+    }
+
+    /// A ticket the note can deliver now: sold with receipts (or given a
+    /// corrected buyer), its event ended and not cancelled, not held, its key
+    /// one the handler holds. The pick if it is one, else one sold on an event
+    /// ending now, in this same call (the clock moves one second).
+    function _deliverable(uint256 pick) internal returns (bytes32 id, uint256 slot, bool ok) {
+        uint256 n = noteSlotEvent.length;
+        if (n > 0) {
+            uint256 i = bound(pick, 0, n - 1);
+            id = noteSlotEvent[i];
+            slot = noteSlotIndex[i];
+            (uint64 endTs, bool cancelled) = ledger.getEventStatus(id);
+            address owner = seenSlotOwner[id][slot];
+            if (
+                !cancelled && block.timestamp >= endTs && !seenMoved[id][slot] && keyOf[owner] != 0
+                    && owner != noteHolder[id][slot]
+            ) return (id, slot, true);
+        }
+        if (bearerMintsSeenDisabled) return (id, slot, false);
+        id = _registerEnding();
+        (slot, ok) = _mintWithReceipts(id, 1 + pick % 3, pick);
+        if (ok) vm.warp(block.timestamp + 1);
+    }
+
+    /// What the note for `slot` carries: the batch's leaves, or none when the
+    /// slot has its own (a corrected buyer's).
+    function _noteLeaves(bytes32 id, uint256 slot) internal view returns (bytes32[] memory) {
+        if (seenLeaf[id][slot] != bytes32(0)) return new bytes32[](0);
+        return noteLeaves[id][noteFirst[id][slot] - 1];
+    }
+
+    /// The last note that landed, kept to submit again.
+    struct SpentNote {
+        bytes32 eventId;
+        uint256 slot;
+        address to;
+        bytes   sig;
+    }
+
+    SpentNote internal lastNote;
+    bool internal hasNote;
+
+    /// The note: a card ticket sold with receipts, handed to its buyer after
+    /// the event on its one-off key's signature, by any submitter.
+    function handover(uint256 pick, address submitter) external {
+        (bytes32 id, uint256 slot, bool ok) = _deliverable(pick);
+        if (!ok) return;
+        _deliver(id, slot, submitter);
+    }
+
+    function _deliver(bytes32 id, uint256 slot, address submitter) internal returns (bool) {
+        address to = noteHolder[id][slot];
+        bytes memory sig = _sign(keyOf[seenSlotOwner[id][slot]], ledger.handoverSlotDigest(id, slot, to));
+        bytes32[] memory leaves = _noteLeaves(id, slot);
+        // A note may land only on an ended, uncancelled event, on a slot not held.
+        bool forbidden = _open(id) || seenMoved[id][slot] || _cancelled(id);
+        vm.prank(submitter == address(0) ? address(0xCAFE) : submitter);
+        try ledger.handoverSlotWithSignature(id, slot, to, noteAnswer[id][slot], noteNk[id][slot], leaves, sig) {
+            if (forbidden) noteRuleBroken = true;
+            _noteLanded(id, slot, to, sig);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    function _cancelled(bytes32 id) internal view returns (bool cancelled) {
+        (, cancelled) = ledger.getEventStatus(id);
+    }
+
+    function _noteLanded(bytes32 id, uint256 slot, address to, bytes memory sig) internal {
+        seenSlotOwner[id][slot] = to;
+        seenMoved[id][slot] = true;
+        seenHandedOver[id][slot] = true;
+        notesMade++;
+        lastNote = SpentNote({eventId: id, slot: slot, to: to, sig: sig});
+        hasNote = true;
+        // The buyer's key holds it now: the transfer actions may move it.
+        actorSlotEvent.push(id);
+        actorSlotIndex.push(slot);
+    }
+
+    /// A note the rules refuse, each road with one thing wrong: before the
+    /// end, to a holder the fingerprint does not name, signed by a key that
+    /// does not hold the slot, with a tampered receipt, on a sale without
+    /// receipts, or used a second time. Must always revert.
+    function handoverUnauthorised(uint256 pick, uint256 road, address submitter) external {
+        uint256 r = road % 6;
+        if (r == 5) {
+            _replayNote(pick, submitter);
+            return;
+        }
+        if (r == 4) {
+            _noteWithoutReceipts(pick, submitter);
+            return;
+        }
+        bytes32 id;
+        uint256 slot;
+        bool ok;
+        if (r == 0) {
+            if (bearerMintsSeenDisabled || eventIds.length == 0) return;
+            id = _openGaEvent(pick);
+            (slot, ok) = _mintWithReceipts(id, 1, pick);
+        } else {
+            (id, slot, ok) = _deliverable(pick);
+        }
+        if (!ok) return;
+        _badNote(r, id, slot, submitter);
+    }
+
+    /// The note for `slot` with road `r`'s one thing wrong (none for road 0:
+    /// the time is what is wrong there).
+    function _badNote(uint256 r, bytes32 id, uint256 slot, address submitter) internal {
+        address to = noteHolder[id][slot];
+        uint256 signer = keyOf[seenSlotOwner[id][slot]];
+        address answer = noteAnswer[id][slot];
+        bytes32[] memory leaves = _noteLeaves(id, slot);
+        if (r == 1) {
+            to = _otherActor(to, seenSlotOwner[id][slot]);
+        } else if (r == 2) {
+            signer = keyOf[to];
+        } else if (r == 3) {
+            // Another leaf changed (the root check), or the receipt's answer
+            // key (the leaf check) when the slot has no siblings.
+            if (leaves.length > 1) leaves[(slot - (noteFirst[id][slot] - 1) + 1) % leaves.length] = keccak256("tampered");
+            else answer = address(0xA11);
+        }
+        bytes memory sig = _sign(signer, ledger.handoverSlotDigest(id, slot, to));
+        unauthorisedNoteAttempts++;
+        vm.prank(submitter == address(0) ? address(0xCAFE) : submitter);
+        try ledger.handoverSlotWithSignature(id, slot, to, answer, noteNk[id][slot], leaves, sig) {
+            noteRuleBroken = true;
+        } catch {}
+    }
+
+    /// An actor key that is neither `a` nor `b`.
+    function _otherActor(address a, address b) internal view returns (address other) {
+        for (uint256 j; j < actorKeys.length; ++j) {
+            other = vm.addr(actorKeys[j]);
+            if (other != a && other != b) return other;
+        }
+    }
+
+    /// A card ticket of a sale WITHOUT receipts (minted under a root no list
+    /// hashes to), its event ended: its own key signs a note to an actor key,
+    /// with a one-leaf list naming that key. Must revert.
+    function _noteWithoutReceipts(uint256 pick, address submitter) internal {
+        if (bearerMintsSeenDisabled) return;
+        bytes32 id = _registerEnding();
+        address owner = vm.addr(actorKeys[bound(pick, 0, actorKeys.length - 1)]);
+        (uint256 slot, bool ok) = _mintBearerTo(id, owner);
+        if (!ok) return;
+        vm.warp(block.timestamp + 1);
+        address to = vm.addr(actorKeys[(bound(pick, 0, actorKeys.length - 1) + 1) % actorKeys.length]);
+        bytes32[] memory leaves = new bytes32[](1);
+        leaves[0] = keccak256(abi.encode(LEAF_TAG, to, address(0xA11), bytes32(pick)));
+        bytes memory sig = _sign(keyOf[owner], ledger.handoverSlotDigest(id, slot, to));
+        unauthorisedNoteAttempts++;
+        vm.prank(submitter == address(0) ? address(0xCAFE) : submitter);
+        try ledger.handoverSlotWithSignature(id, slot, to, address(0xA11), bytes32(pick), leaves, sig) {
+            noteRuleBroken = true;
+        } catch {}
+    }
+
+    /// The last note that landed, submitted again. When none has, one is
+    /// delivered in this same call first.
+    function _replayNote(uint256 pick, address submitter) internal {
+        if (!hasNote) {
+            (bytes32 id, uint256 slot, bool ok) = _deliverable(pick);
+            if (!ok || !_deliver(id, slot, submitter)) return;
+        }
+        SpentNote memory s = lastNote;
+        bytes32[] memory leaves = _noteLeaves(s.eventId, s.slot);
+        unauthorisedNoteAttempts++;
+        vm.prank(submitter == address(0) ? address(0xCAFE) : submitter);
+        try ledger.handoverSlotWithSignature(
+            s.eventId, s.slot, s.to, noteAnswer[s.eventId][s.slot], noteNk[s.eventId][s.slot], leaves, s.sig
+        ) {
+            noteRuleBroken = true;
         } catch {}
     }
 
@@ -903,13 +1538,13 @@ contract LedgerHandler is Test {
         bool landed;
         uint256 first;
         if (bearer && !bearerMintsSeenDisabled) {
-            try ledger.batchClaimSeatsBearer(id, owners, seats, bytes32(uint256(12))) returns (uint256 f) {
+            try ledger.batchClaimSeatsBearer(id, owners, seats, bytes32(uint256(12)), ROOT) returns (uint256 f) {
                 landed = true;
                 first = f;
             } catch {}
         } else {
             bearer = false;
-            try ledger.batchClaimSeats(id, owners, seats, bytes32(uint256(13))) returns (uint256 f) {
+            try ledger.batchClaimSeats(id, owners, seats, bytes32(uint256(13)), ROOT) returns (uint256 f) {
                 landed = true;
                 first = f;
             } catch {}
@@ -935,15 +1570,15 @@ contract LedgerHandler is Test {
         kindMismatchAttempts++;
         uint256 r = road % 3;
         if (r == 0) {
-            try ledger.claimFor(id, address(0x3), bytes32(uint256(18))) {
+            try ledger.claimFor(id, address(0x3), bytes32(uint256(18)), ROOT) {
                 seatRuleBroken = true;
             } catch {}
         } else if (r == 1) {
-            try ledger.batchClaimFor(id, one, bytes32(uint256(18))) {
+            try ledger.batchClaimFor(id, one, bytes32(uint256(18)), ROOT) {
                 seatRuleBroken = true;
             } catch {}
         } else {
-            try ledger.batchClaimBearer(id, one, bytes32(uint256(18))) {
+            try ledger.batchClaimBearer(id, one, bytes32(uint256(18)), ROOT) {
                 seatRuleBroken = true;
             } catch {}
         }
@@ -971,7 +1606,7 @@ contract LedgerHandler is Test {
             uint256 seat = _freeSeat(id, pick);
             if (seat == type(uint256).max) return;
             seats[0] = seat;
-            try ledger.batchClaimSeats(id, owners, seats, bytes32(uint256(17))) returns (uint256 f) {
+            try ledger.batchClaimSeats(id, owners, seats, bytes32(uint256(17)), ROOT) returns (uint256 f) {
                 _recordSlot(id, f, address(0x3));
                 seenSeat[id][f] = seat + 1;
             } catch {
@@ -983,7 +1618,7 @@ contract LedgerHandler is Test {
         }
         seats[0] = held - 1;
         takenSeatAttempts++;
-        try ledger.batchClaimSeats(id, owners, seats, bytes32(uint256(14))) {
+        try ledger.batchClaimSeats(id, owners, seats, bytes32(uint256(14)), ROOT) {
             seatRuleBroken = true;
         } catch {}
     }
@@ -1013,7 +1648,11 @@ contract LedgerHandler is Test {
             slot = actorSeatSlot[i];
             (uint64 endTs, bool cancelled) = ledger.getEventStatus(id);
             usable = !cancelled && block.timestamp < endTs && keyOf[seenSlotOwner[id][slot]] != 0;
-            if (!twoParty) usable = usable && seenBearer[id][slot] && !seenMoved[id][slot];
+            // The organiser's road takes an unheld card ticket; the holder's
+            // takes anything else (the locked-key rule refuses it a card
+            // ticket nobody has handed over: `lockedBearerMove`).
+            bool lockedCard = seenBearer[id][slot] && !seenMoved[id][slot];
+            usable = usable && (twoParty ? !lockedCard : lockedCard);
         }
         // An unusable pick gets a fresh seat minted in this same call, so the
         // move witnesses never starve (the #18 lesson).
@@ -1027,13 +1666,13 @@ contract LedgerHandler is Test {
             uint256[] memory seats = new uint256[](1);
             seats[0] = seat;
             if (twoParty) {
-                try ledger.batchClaimSeats(id, one, seats, bytes32(uint256(15))) returns (uint256 f) {
+                try ledger.batchClaimSeats(id, one, seats, bytes32(uint256(15)), ROOT) returns (uint256 f) {
                     slot = f;
                 } catch {
                     return;
                 }
             } else {
-                try ledger.batchClaimSeatsBearer(id, one, seats, bytes32(uint256(16))) returns (uint256 f) {
+                try ledger.batchClaimSeatsBearer(id, one, seats, bytes32(uint256(16)), ROOT) returns (uint256 f) {
                     slot = f;
                 } catch {
                     return;
@@ -1054,35 +1693,67 @@ contract LedgerHandler is Test {
         uint256 deadline = block.timestamp + 1 hours;
 
         bool bearerPath = !twoParty && seenBearer[id][slot] && !seenMoved[id][slot] && !bearerMintsSeenDisabled;
+        // Each road signed for any submitter, or sent by the organiser itself
+        // (its account or, for the bearer move, its key): the direct forms.
+        bool direct = (seatSeed / 9) % 2 == 1;
         bool landed;
         if (bearerPath) {
-            bytes memory bearerSig =
-                _sign(keyOf[expectedKey[id]], ledger.reseatBearerDigest(id, slot, toSeat, issued, deadline));
-            vm.prank(submitter);
-            try ledger.reseatBearer(id, slot, toSeat, issued, deadline, bearerSig) {
-                landed = true;
-                bearerReseats++;
-            } catch {}
+            if (direct) {
+                vm.prank((seatSeed / 18) % 2 == 1 ? expectedKey[id] : stamped[id].organiser);
+                try ledger.reseatBearer(id, slot, toSeat) {
+                    landed = true;
+                } catch {}
+            } else {
+                bytes memory bearerSig =
+                    _sign(keyOf[expectedKey[id]], ledger.reseatBearerDigest(id, slot, toSeat, issued, deadline));
+                vm.prank(submitter);
+                try ledger.reseatBearerWithSignature(id, slot, toSeat, issued, deadline, bearerSig) {
+                    landed = true;
+                } catch {}
+            }
+            if (landed) bearerReseats++;
         } else {
-            uint256 holderKey = keyOf[seenSlotOwner[id][slot]];
-            if (holderKey == 0) return; // moved to a key the handler does not hold
-            bytes32 digest = ledger.reseatDigest(id, slot, toSeat, issued, deadline);
-            bytes memory orgSig = _sign(keyOf[expectedKey[id]], digest);
-            vm.prank(submitter);
-            try ledger.reseat(id, slot, toSeat, issued, deadline, orgSig, _sign(holderKey, digest)) {
-                landed = true;
+            landed = _twoPartyReseat(id, slot, toSeat, direct, submitter);
+            if (landed) {
                 holderReseats++;
                 seenMoved[id][slot] = true;
+            }
+        }
+        if (landed) {
+            if (direct) directReseats++;
+            seenSeat[id][slot] = toSeat == ledger.NO_SEAT() ? 0 : toSeat + 1;
+        }
+    }
+
+    function _twoPartyReseat(bytes32 id, uint256 slot, uint256 toSeat, bool direct, address submitter)
+        internal
+        returns (bool landed)
+    {
+        uint256 holderKey = keyOf[seenSlotOwner[id][slot]];
+        if (holderKey == 0) return false; // moved to a key the handler does not hold
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 digest = ledger.reseatDigest(id, slot, toSeat, block.timestamp, deadline);
+        bytes memory h = _sign(holderKey, digest);
+        if (direct) {
+            vm.prank(stamped[id].organiser);
+            try ledger.reseat(id, slot, toSeat, block.timestamp, deadline, h) {
+                landed = true;
+            } catch {}
+        } else {
+            bytes memory orgSig = _sign(keyOf[expectedKey[id]], digest);
+            vm.prank(submitter);
+            try ledger.reseatWithSignature(id, slot, toSeat, block.timestamp, deadline, orgSig, h) {
+                landed = true;
             } catch {}
         }
-        if (landed) seenSeat[id][slot] = toSeat == ledger.NO_SEAT() ? 0 : toSeat + 1;
     }
 
     /// A seat move without the consent it needs: a bearer move signed by a
     /// key that is not the organiser's, a holder's signature alone (as both
-    /// signatures), a held slot through `reseatBearer`, or the organiser's
-    /// half of a two-party consent handed to `reseatBearer` (audit 1152 L-1).
-    /// Must always revert.
+    /// signatures), a held slot through `reseatBearer`, the organiser's half
+    /// of a two-party consent handed to `reseatBearer` (audit 1152 L-1), or
+    /// either direct form sent by someone who is not the organiser. Must
+    /// always revert.
     function reseatUnauthorised(uint256 pick, uint256 seatSeed, uint256 road) external {
         if (actorSeatEvent.length == 0) return;
         uint256 i = bound(pick, 0, actorSeatEvent.length - 1);
@@ -1094,31 +1765,50 @@ contract LedgerHandler is Test {
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 twoPartyDigest = ledger.reseatDigest(id, slot, toSeat, issued, deadline);
         bytes32 bearerDigest = ledger.reseatBearerDigest(id, slot, toSeat, issued, deadline);
-        uint256 r = road % 4;
+        uint256 r = road % 6;
         unauthorisedReseatAttempts++;
         if (r == 0) {
             bytes memory wrong = _sign(actorKeys[bound(seatSeed, 0, actorKeys.length - 1)], bearerDigest);
-            try ledger.reseatBearer(id, slot, toSeat, issued, deadline, wrong) {
+            try ledger.reseatBearerWithSignature(id, slot, toSeat, issued, deadline, wrong) {
                 seatRuleBroken = true;
             } catch {}
         } else if (r == 1) {
             uint256 holderKey = keyOf[seenSlotOwner[id][slot]];
             if (holderKey == 0 || vm.addr(holderKey) == expectedKey[id]) return;
             bytes memory h = _sign(holderKey, twoPartyDigest);
-            try ledger.reseat(id, slot, toSeat, issued, deadline, h, h) {
+            try ledger.reseatWithSignature(id, slot, toSeat, issued, deadline, h, h) {
                 seatRuleBroken = true;
             } catch {}
         } else if (r == 2) {
             if (!seenMoved[id][slot]) return;
             bytes memory orgSig = _sign(keyOf[expectedKey[id]], bearerDigest);
-            try ledger.reseatBearer(id, slot, toSeat, issued, deadline, orgSig) {
+            try ledger.reseatBearerWithSignature(id, slot, toSeat, issued, deadline, orgSig) {
+                seatRuleBroken = true;
+            } catch {}
+        } else if (r == 3) {
+            bytes memory twoPartyHalf = _sign(keyOf[expectedKey[id]], twoPartyDigest);
+            try ledger.reseatBearerWithSignature(id, slot, toSeat, issued, deadline, twoPartyHalf) {
                 seatRuleBroken = true;
             } catch {}
         } else {
-            bytes memory twoPartyHalf = _sign(keyOf[expectedKey[id]], twoPartyDigest);
-            try ledger.reseatBearer(id, slot, toSeat, issued, deadline, twoPartyHalf) {
-                seatRuleBroken = true;
-            } catch {}
+            // A direct form from a stranger: the handler is a sponsor, and the
+            // organiser of some events, so it never sends these itself.
+            address stranger = address(uint160(seatSeed));
+            if (stranger == stamped[id].organiser || stranger == expectedKey[id]) stranger = address(0xBAD);
+            if (r == 4) {
+                vm.prank(stranger);
+                try ledger.reseatBearer(id, slot, toSeat) {
+                    seatRuleBroken = true;
+                } catch {}
+            } else {
+                uint256 holderKey = keyOf[seenSlotOwner[id][slot]];
+                if (holderKey == 0) return;
+                bytes memory h = _sign(holderKey, twoPartyDigest);
+                vm.prank(stranger);
+                try ledger.reseat(id, slot, toSeat, issued, deadline, h) {
+                    seatRuleBroken = true;
+                } catch {}
+            }
         }
     }
 
@@ -1184,10 +1874,15 @@ contract LedgerHandler is Test {
         } catch {}
     }
 
-    /// The off switch. Held back until a reissue and a bearer seat move have
-    /// run, or most campaigns would switch it off before exercising either.
+    /// The off switch. Held back until every witness that needs a fresh card
+    /// ticket has landed (each replacement road, a bearer seat move, a note,
+    /// the refusals), or most campaigns would switch it off before exercising
+    /// them. Notes, and the refusals that need no fresh ticket, carry on after.
     function disableBearerMints() external {
-        if (reissuesMade == 0 || bearerReseats == 0 || bearerMintsSeenDisabled) return;
+        if (bearerMintsSeenDisabled || bearerReseats == 0 || directReseats == 0) return;
+        if (accountReplacements == 0 || keyReplacements == 0 || signedReplacements == 0) return;
+        if (approvedReplacements == 0 || unauthorisedReplacementAttempts == 0) return;
+        if (notesMade == 0 || unauthorisedNoteAttempts == 0 || lockedKeyAttempts == 0) return;
         vm.prank(ledgerOwner);
         ledger.disableBearerMints();
         bearerMintsSeenDisabled = true;
@@ -1244,7 +1939,7 @@ contract LedgerHandler is Test {
             if (seenSlotOwner[id][slot] != address(0)) return (id, slot);
         }
         id = _openGaEvent(eventIndex);
-        try ledger.claimFor(id, address(0x3), bytes32(uint256(10))) returns (uint256 s) {
+        try ledger.claimFor(id, address(0x3), bytes32(uint256(10)), ROOT) returns (uint256 s) {
             _recordSlot(id, s, address(0x3));
             slot = s;
         } catch {
@@ -1291,7 +1986,7 @@ contract WoCoTicketLedgerInvariantTest is Test {
     }
 
     /// Never oversell: allocation never exceeds the event's supply, whoever
-    /// moved it and however. A reissue mints nothing, so this covers it too.
+    /// moved it and however. A replacement mints nothing, so this covers it too.
     /// forge-config: default.invariant.runs = 64
     function invariant_NeverOversells() public view {
         uint256 n = handler.eventCount();
@@ -1377,26 +2072,62 @@ contract WoCoTicketLedgerInvariantTest is Test {
         }
     }
 
-    /// Reissue reaches only what the rules allow: no non-bearer or
-    /// holder-moved slot, nor anything after the off switch, was ever
-    /// re-pointed or bearer-minted, and no reissue minted a slot. The flags
+    /// Replacement reaches only what the rules allow, on the organiser's
+    /// authority only: no non-bearer or held slot, nor anything after the off
+    /// switch, the end or a cancel, was ever swapped or bearer-minted; no
+    /// replacement minted a slot; the delegate's count is exactly what landed
+    /// and within the ceiling; a retired delegate never landed one. The flags
     /// are what the handler saw: `bearer` exactly as minted, `held` exactly
-    /// when a holder has moved the slot (never set by a reissue).
+    /// when a holder moved the slot or the note handed it over (never set by a
+    /// replacement), and on a card ticket exactly when the note did: the
+    /// locked-key rule. Every claimed slot carries a fingerprint, a sale with
+    /// receipts exactly the root the handler computed, and every slot leaf is
+    /// exactly the one its last corrected replacement set.
     /// forge-config: default.invariant.runs = 64
-    function invariant_ReissueIsBounded() public view {
-        assertFalse(handler.forbiddenReissue(), "a reissue or bearer mint landed that the rules forbid");
-        assertFalse(handler.reissueUsedASeat(), "a reissue minted a slot");
+    function invariant_ReplacementIsBounded() public view {
+        assertFalse(handler.forbiddenReplacement(), "a replacement or bearer mint landed that the rules forbid");
+        assertFalse(handler.replacementUsedASeat(), "a replacement minted a slot");
+        assertFalse(handler.unauthorisedReplacementLanded(), "a replacement landed without the organiser's authority");
+        address delegate = handler.DELEGATE();
+        address retired = handler.RETIRED_DELEGATE();
         uint256 n = handler.eventCount();
         for (uint256 i; i < n; ++i) {
             bytes32 id = handler.eventIds(i);
-            uint256 count = handler.seenSlotCount(id);
-            for (uint256 s; s < count; ++s) {
-                if (ledger.slotOwner(id, s) == address(0)) continue;
-                (bool bearer, bool held) = ledger.getSlotFlags(id, s);
-                assertEq(bearer, handler.seenBearer(id, s), "a slot's bearer bit is not as minted");
-                assertEq(held, handler.seenMoved(id, s), "held is not exactly 'a holder moved it'");
-            }
+            (, uint64 minted, , ) = ledger.getEvent(id);
+            uint256 ceiling = uint256(minted) * ledger.REPLACE_CEILING_PERCENT() / 100;
+            if (ceiling == 0) ceiling = 1;
+            uint256 used = ledger.replacementsUsed(id, delegate);
+            assertEq(used, handler.approvedUsed(id), "the delegate's count is not what landed");
+            assertLe(used, ceiling, "the delegate passed the ceiling");
+            assertEq(ledger.replacementsUsed(id, retired), 0, "a retired delegate replaced a ticket");
+            _checkSlots(id);
         }
+    }
+
+    function _checkSlots(bytes32 id) internal view {
+        uint256 count = handler.seenSlotCount(id);
+        for (uint256 s; s < count; ++s) {
+            if (ledger.slotOwner(id, s) == address(0)) continue;
+            (bool bearer, bool held) = ledger.getSlotFlags(id, s);
+            assertEq(bearer, handler.seenBearer(id, s), "a slot's bearer bit is not as minted");
+            assertEq(held, handler.seenMoved(id, s), "held is not exactly 'a holder moved it or the note did'");
+            if (bearer) assertEq(held, handler.seenHandedOver(id, s), "a card ticket is held other than by the note");
+            (uint64 first, bytes32 root, bytes32 leaf) = ledger.getSlotHolding(id, s);
+            assertTrue(root != bytes32(0), "a claimed slot has no fingerprint");
+            bytes32 computed = handler.noteRoot(id, first);
+            if (computed != bytes32(0)) assertEq(root, computed, "a receipts batch carries another root");
+            assertEq(leaf, handler.seenLeaf(id, s), "a slot leaf is not the one its replacement set");
+        }
+    }
+
+    /// The card ticket's two rules: its own key never moves it before the
+    /// note (no transfer, no holder half of a seat move), and the note lands
+    /// only after the end, never on a cancelled event, never twice, and only to
+    /// the holder the fingerprint names.
+    /// forge-config: default.invariant.runs = 64
+    function invariant_CardTicketsMoveOnlyByTheirRules() public view {
+        assertFalse(handler.lockedKeyBroken(), "an unheld card ticket moved on its own key");
+        assertFalse(handler.noteRuleBroken(), "a note landed that the rules refuse");
     }
 
     /// The off switch is one-way.
@@ -1449,8 +2180,16 @@ contract WoCoTicketLedgerInvariantTest is Test {
             0,
             "campaign never replayed a spent signature with only the nonce standing"
         );
-        assertGt(handler.reissuesMade(), 0, "campaign never exercised reissue");
-        assertGt(handler.ineligibleReissueAttempts(), 0, "campaign never attempted an ineligible reissue");
+        assertGt(handler.accountReplacements(), 0, "campaign never replaced from the organiser's account");
+        assertGt(handler.keyReplacements(), 0, "campaign never replaced from the organiser key");
+        assertGt(handler.signedReplacements(), 0, "campaign never landed a signed replacement");
+        assertGt(handler.approvedReplacements(), 0, "campaign never landed a delegate's replacement");
+        assertGt(handler.ineligibleReplacementAttempts(), 0, "campaign never attempted an ineligible replacement");
+        assertGt(handler.unauthorisedReplacementAttempts(), 0, "campaign never tried a replacement without authority");
+        assertGt(handler.notesMade(), 0, "campaign never delivered a note");
+        assertGt(handler.unauthorisedNoteAttempts(), 0, "campaign never tried a note the rules refuse");
+        assertGt(handler.lockedKeyAttempts(), 0, "campaign never tried to move a card ticket on its own key");
+        assertGt(handler.directReseats(), 0, "campaign never landed a direct seat move");
         assertGt(handler.supplySets(), 0, "campaign never exercised setSupply");
         assertGt(handler.cutoffExtensions(), 0, "campaign never exercised extendSalesEnd");
         assertGt(handler.aboveRegisteredAttempts(), 0, "campaign never tried a supply above the registered one");
@@ -1472,9 +2211,9 @@ contract WoCoTicketLedgerInvariantTest is Test {
     }
 
     /// A slot's owner changes ONLY through a transfer its own owner authorised —
-    /// by sending it, or by signing it — or through version 2's `reissue` of a
-    /// bearer slot no holder has moved, which `invariant_ReissueIsBounded`
-    /// fences.
+    /// by sending it, or by signing it — or through version 3's organiser
+    /// replacement of an unheld card ticket (`invariant_ReplacementIsBounded`
+    /// fences it) or the note (`invariant_CardTicketsMoveOnlyByTheirRules`).
     ///
     /// This used to read "once a slot has an owner, that owner never changes",
     /// and that literal form is no longer true — transfers exist so a ticket
@@ -1486,9 +2225,9 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// if no sponsor/organiser/clock/submitter action rewrites a slot here,
     /// none can.
     ///
-    /// The handler tracks ownership THROUGH both transfer paths and reissue, so
-    /// this still fails on any rewrite that came from none of them — which is
-    /// the property that was actually load-bearing all along.
+    /// The handler tracks ownership THROUGH both transfer paths, replacement
+    /// and the note, so this still fails on any rewrite that came from none of
+    /// them — which is the property that was actually load-bearing all along.
     /// forge-config: default.invariant.runs = 64
     function invariant_SlotsAreOnlyMovedByTheirOwner() public view {
         assertFalse(

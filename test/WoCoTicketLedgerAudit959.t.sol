@@ -29,6 +29,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
 
     uint32  constant CAP      = 5;
     bytes32 constant MANIFEST = keccak256("manifest");
+    bytes32 constant ROOT     = keccak256("holding-root");
     uint64  constant SUPPLY   = 1_000;
     uint256 constant NOW      = 1_800_000_000;
     uint64  constant END_TS   = 1_800_604_800; // NOW + 7 days
@@ -54,7 +55,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
 
     function _mint(address as_, bytes32 eventId, uint256 n) internal {
         vm.prank(as_);
-        ledger.batchClaimFor(eventId, _owners(n), keccak256("order"));
+        ledger.batchClaimFor(eventId, _owners(n), keccak256("order"), ROOT);
     }
 
     function _remaining(address s) internal view returns (uint32 remaining) {
@@ -80,13 +81,13 @@ contract WoCoTicketLedgerAudit959Test is Test {
         bytes32 eventId = _register();
         for (uint256 i; i < CAP; ++i) {
             vm.prank(sponsor);
-            ledger.claimFor(eventId, buyer, bytes32(i));
+            ledger.claimFor(eventId, buyer, bytes32(i), ROOT);
         }
         assertEq(_remaining(sponsor), 0);
 
         vm.expectRevert(abi.encodeWithSelector(WoCoTicketLedger.MintCapExceeded.selector, sponsor, uint64(NOW + 1 hours)));
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, bytes32(uint256(99)));
+        ledger.claimFor(eventId, buyer, bytes32(uint256(99)), ROOT);
     }
 
     /// A batch is charged per SLOT, and one that does not fit is refused whole:
@@ -98,7 +99,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
 
         vm.expectRevert(abi.encodeWithSelector(WoCoTicketLedger.MintCapExceeded.selector, sponsor, uint64(NOW + 1 hours)));
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, _owners(2), keccak256("order"));
+        ledger.batchClaimFor(eventId, _owners(2), keccak256("order"), ROOT);
 
         (, uint64 nextSlot, , ) = ledger.getEvent(eventId);
         assertEq(nextSlot, 4, "refused batch minted nothing");
@@ -113,7 +114,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
         vm.warp(NOW + 1 hours - 1);
         vm.expectRevert(abi.encodeWithSelector(WoCoTicketLedger.MintCapExceeded.selector, sponsor, uint64(NOW + 1 hours)));
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, 0);
+        ledger.claimFor(eventId, buyer, 0, ROOT);
 
         vm.warp(NOW + 1 hours);
         _mint(sponsor, eventId, CAP);
@@ -149,7 +150,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
 
         vm.expectRevert(abi.encodeWithSelector(WoCoTicketLedger.MintCapExceeded.selector, sponsor, uint64(NOW + 1 hours)));
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, 0);
+        ledger.claimFor(eventId, buyer, 0, ROOT);
         assertTrue(ledger.authorisedSponsors(sponsor));
 
         vm.prank(owner);
@@ -172,7 +173,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
         assertEq(_remaining(sponsor), 0, "a lowered cap below the spent count leaves nothing");
         vm.expectRevert(abi.encodeWithSelector(WoCoTicketLedger.MintCapExceeded.selector, sponsor, uint64(NOW + 1 hours)));
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, 0);
+        ledger.claimFor(eventId, buyer, 0, ROOT);
 
         vm.warp(NOW + 30 minutes);
         vm.prank(owner);
@@ -205,7 +206,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
         assertEq(_remaining(sponsor), 0);
         vm.expectRevert(abi.encodeWithSelector(WoCoTicketLedger.MintCapExceeded.selector, sponsor, uint64(NOW + 1 hours)));
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, 0);
+        ledger.claimFor(eventId, buyer, 0, ROOT);
     }
 
     function test_SetSponsorMintCap_OwnerOnly() public {
@@ -249,7 +250,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
         for (uint256 i; i < sizes.length; ++i) {
             uint256 n = bound(sizes[i], 1, 4);
             vm.prank(sponsor);
-            try ledger.batchClaimFor(eventId, _owners(n), 0) {
+            try ledger.batchClaimFor(eventId, _owners(n), 0, ROOT) {
                 minted += n;
             } catch {}
         }
@@ -340,7 +341,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
     function test_SlotTransferred_IndexesEventFromAndTo() public {
         bytes32 eventId = _register();
         vm.prank(sponsor);
-        uint256 slot = ledger.claimFor(eventId, buyer, 0);
+        uint256 slot = ledger.claimFor(eventId, buyer, 0, ROOT);
 
         vm.recordLogs();
         vm.prank(buyer);
@@ -361,7 +362,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
     function test_Transfer_ToTheLedgerItselfIsRefused() public {
         bytes32 eventId = _register();
         vm.prank(sponsor);
-        uint256 slot = ledger.claimFor(eventId, buyer, 0);
+        uint256 slot = ledger.claimFor(eventId, buyer, 0, ROOT);
 
         vm.expectRevert(WoCoTicketLedger.TransferToLedger.selector);
         vm.prank(buyer);
@@ -373,7 +374,7 @@ contract WoCoTicketLedgerAudit959Test is Test {
         address holder = vm.addr(pk);
         bytes32 eventId = _register();
         vm.prank(sponsor);
-        uint256 slot = ledger.claimFor(eventId, holder, 0);
+        uint256 slot = ledger.claimFor(eventId, holder, 0, ROOT);
 
         uint256 deadline = NOW + 15 minutes;
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, ledger.transferSlotDigest(eventId, slot, address(ledger), deadline));
@@ -406,7 +407,7 @@ contract CapHandler is Test {
         n = bound(n, 1, 20);
         address[] memory to = new address[](n);
         for (uint256 i; i < n; ++i) to[i] = address(0xB0B);
-        try ledger.batchClaimFor(eventId, to, 0) {
+        try ledger.batchClaimFor(eventId, to, 0, keccak256("holding-root")) {
             // The handler is its own oracle for the window, never the contract
             // under test: a re-anchor after a warp would otherwise look like a
             // legitimate new window.

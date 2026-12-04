@@ -24,6 +24,7 @@ contract WoCoTicketLedgerAudit960Test is Test {
 
     uint32  constant CAP      = 5;
     bytes32 constant MANIFEST = keccak256("manifest");
+    bytes32 constant ROOT     = keccak256("holding-root");
     uint64  constant SUPPLY   = 1_000;
     uint256 constant NOW      = 1_800_000_000;
     uint64  constant END_TS   = 1_800_604_800;
@@ -42,7 +43,7 @@ contract WoCoTicketLedgerAudit960Test is Test {
         address[] memory a = new address[](n);
         for (uint256 i; i < n; ++i) a[i] = buyer;
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, a, 0);
+        ledger.batchClaimFor(eventId, a, 0, ROOT);
     }
 
     // ── M-1 ───────────────────────────────────────────────────────────────────
@@ -51,7 +52,7 @@ contract WoCoTicketLedgerAudit960Test is Test {
         bytes32 eventId = _register();
         vm.expectRevert(WoCoTicketLedger.TransferToLedger.selector);
         vm.prank(sponsor);
-        ledger.claimFor(eventId, address(ledger), 0);
+        ledger.claimFor(eventId, address(ledger), 0, ROOT);
     }
 
     function test_BatchClaimFor_RefusesTheLedgerAnywhereInTheBatch() public {
@@ -62,7 +63,7 @@ contract WoCoTicketLedgerAudit960Test is Test {
         a[2] = buyer;
         vm.expectRevert(WoCoTicketLedger.TransferToLedger.selector);
         vm.prank(sponsor);
-        ledger.batchClaimFor(eventId, a, 0);
+        ledger.batchClaimFor(eventId, a, 0, ROOT);
     }
 
     // ── M-2 ───────────────────────────────────────────────────────────────────
@@ -90,7 +91,7 @@ contract WoCoTicketLedgerAudit960Test is Test {
         _mint(eventId, CAP);
         vm.expectRevert(abi.encodeWithSelector(WoCoTicketLedger.MintCapExceeded.selector, sponsor, uint64(NOW + 30 minutes + 1 hours)));
         vm.prank(sponsor);
-        ledger.claimFor(eventId, buyer, 0);
+        ledger.claimFor(eventId, buyer, 0, ROOT);
     }
 
     /// Between finite caps the open window still keeps its count: only the
