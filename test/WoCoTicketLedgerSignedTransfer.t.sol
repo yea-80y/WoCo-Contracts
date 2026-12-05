@@ -38,6 +38,7 @@ contract WoCoTicketLedgerSignedTransferTest is Test {
     address other     = makeAddr("other");
 
     bytes32 constant MANIFEST = keccak256("manifest");
+    bytes32 constant ROOT     = keccak256("holding-root");
     uint64  constant SUPPLY   = 10;
     uint256 constant NOW      = 1_800_000_000;
     uint256 constant DEADLINE = NOW + 15 minutes;
@@ -63,7 +64,7 @@ contract WoCoTicketLedgerSignedTransferTest is Test {
         vm.prank(sponsor);
         eventId = l.registerEvent(organiser, organiser,SUPPLY, MANIFEST, END_TS);
         vm.prank(sponsor);
-        slot = l.claimFor(eventId, to, keccak256("stripe-ref"));
+        slot = l.claimFor(eventId, to, keccak256("stripe-ref"), ROOT);
     }
 
     function _claimToHolder() internal returns (bytes32 eventId, uint256 slot) {
@@ -86,8 +87,8 @@ contract WoCoTicketLedgerSignedTransferTest is Test {
         uint256 deadline
     ) internal pure returns (bytes32) {
         bytes32 domainSeparator = keccak256(
-            // Version "2": the successor ledger. A version-1 signature must never move a version-2 slot.
-            abi.encode(DOMAIN_TYPEHASH, keccak256("WoCoTicketLedger"), keccak256("2"), chainId, verifyingContract)
+            // Version "3": a signature for an earlier ledger must never move a version-3 slot.
+            abi.encode(DOMAIN_TYPEHASH, keccak256("WoCoTicketLedger"), keccak256("3"), chainId, verifyingContract)
         );
         bytes32 structHash = keccak256(abi.encode(TRANSFER_TYPEHASH, eventId, slot, from, to, nonce, deadline));
         return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
@@ -146,7 +147,7 @@ contract WoCoTicketLedgerSignedTransferTest is Test {
         (, string memory name, string memory version, uint256 chainId, address verifyingContract, , ) =
             ledger.eip712Domain();
         assertEq(name, "WoCoTicketLedger");
-        assertEq(version, "2");
+        assertEq(version, "3");
         assertEq(chainId, block.chainid);
         assertEq(verifyingContract, address(ledger));
     }
@@ -175,7 +176,7 @@ contract WoCoTicketLedgerSignedTransferTest is Test {
     function test_SubmitterCannotApplyItToAnotherSlot() public {
         (bytes32 eventId, uint256 slot) = _claimToHolder();
         vm.prank(sponsor);
-        uint256 slot2 = ledger.claimFor(eventId, holder, keccak256("second-order"));
+        uint256 slot2 = ledger.claimFor(eventId, holder, keccak256("second-order"), ROOT);
         bytes memory sig = _holderSigns(eventId, slot, recipient, DEADLINE);
 
         vm.prank(relayer);
@@ -191,7 +192,7 @@ contract WoCoTicketLedgerSignedTransferTest is Test {
         vm.prank(sponsor);
         bytes32 eventB = ledger.registerEvent(organiser, organiser,SUPPLY, keccak256("manifest-B"), END_TS);
         vm.prank(sponsor);
-        uint256 slotB = ledger.claimFor(eventB, holder, keccak256("stripe-ref-B"));
+        uint256 slotB = ledger.claimFor(eventB, holder, keccak256("stripe-ref-B"), ROOT);
         assertEq(slotA, slotB, "precondition: same slot index in both events");
 
         bytes memory sig = _holderSigns(eventA, slotA, recipient, DEADLINE);

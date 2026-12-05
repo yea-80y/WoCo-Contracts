@@ -62,6 +62,11 @@ import {WoCoTicketLedger, LEDGER_UNLIMITED_MINTS} from "../src/WoCoTicketLedger.
  *   3. Confirm owner() and disputeAuthority() both read the Safe.
  */
 contract DeployWoCoTicketLedger is Script {
+    /// The ledger's EIP-712 domain, written into the deployment record and
+    /// checked against the deployed contract before it is.
+    string internal constant EIP712_NAME = "WoCoTicketLedger";
+    string internal constant EIP712_VERSION = "3";
+
     struct Config {
         uint256 deployerPk;
         address owner;
@@ -159,6 +164,11 @@ contract DeployWoCoTicketLedger is Script {
         require(ledger.authorisedSponsors(c.sponsor), "sponsor read-back failed");
         (uint32 capBack,,) = ledger.sponsorMintAllowance(c.sponsor);
         require(capBack == perHour, "cap read-back failed");
+        // The app takes the signing domain from the deployment record and checks
+        // it against `eip712Domain()`: the record must state what the chain says.
+        (, string memory domainName, string memory domainVersion,,,,) = ledger.eip712Domain();
+        require(keccak256(bytes(domainName)) == keccak256(bytes(EIP712_NAME)), "domain name read-back failed");
+        require(keccak256(bytes(domainVersion)) == keccak256(bytes(EIP712_VERSION)), "domain version read-back failed");
 
         console.log("WoCoTicketLedger deployed to:", address(ledger));
 
@@ -233,7 +243,9 @@ contract DeployWoCoTicketLedger is Script {
 
         string memory obj = "deployment";
         vm.serializeString (obj, "contract",              "WoCoTicketLedger");
-        vm.serializeString (obj, "version",               "2");
+        vm.serializeString (obj, "version",               EIP712_VERSION);
+        vm.serializeString (obj, "eip712Name",            EIP712_NAME);
+        vm.serializeString (obj, "eip712Version",         EIP712_VERSION);
         vm.serializeUint   (obj, "chainId",               block.chainid);
         vm.serializeAddress(obj, "deployer",              deployer);
         vm.serializeAddress(obj, "owner",                 owner);
@@ -243,13 +255,14 @@ contract DeployWoCoTicketLedger is Script {
         vm.serializeString (obj, "note_payments",         "Holds no funds. Money lives in WoCoPayments (not yet built)");
         string memory json = vm.serializeAddress(obj, "address", contractAddr);
 
-        // Version 2's own record. `{chainId}-ledger.json` is the deployed
-        // version 1's, which the server's records still name: writing over it
-        // would lose the only record of where those events live.
+        // Version 3's own record. `{chainId}-ledger.json` and `-ledger2.json`
+        // are the deployed versions 1 and 2, which the server's records still
+        // name: writing over either would lose the only record of where those
+        // events live.
         string memory path = string.concat(
             "deployments/",
             vm.toString(block.chainid),
-            "-ledger2.json"
+            "-ledger3.json"
         );
         vm.writeJson(json, path);
         console.log("Deployment saved to:", path);

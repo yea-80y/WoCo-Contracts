@@ -134,6 +134,24 @@ contract WoCoHoldingVectorsTest is Test {
             )
         );
         assertTrue(_typed(_domain("WoCoTicketLedger", "2"), transferStruct) != RECEIPT_DIGEST);
+        assertTrue(_typed(_domain("WoCoTicketLedger", "3"), transferStruct) != RECEIPT_DIGEST);
+        // Nor as version 3's note: the note is its own type, signed apart.
+        bytes32 handoverStruct = keccak256(
+            abi.encode(
+                keccak256("HandoverSlot(bytes32 eventId,uint256 slot,address from,address to,uint256 epoch)"),
+                EVENT_ID,
+                SLOT,
+                vm.addr(BURNER_KEY),
+                HOLDER_0,
+                uint256(0)
+            )
+        );
+        assertTrue(_typed(_domain("WoCoTicketLedger", "3"), handoverStruct) != RECEIPT_DIGEST);
+        // And the note is never a transfer, over the same slot, from and to.
+        assertTrue(
+            _typed(_domain("WoCoTicketLedger", "3"), handoverStruct)
+                != _typed(_domain("WoCoTicketLedger", "3"), transferStruct)
+        );
     }
 
     function _split(bytes memory sig) private pure returns (bytes32 r, bytes32 s, uint8 v) {
