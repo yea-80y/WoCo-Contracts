@@ -488,9 +488,14 @@ contract LedgerHandler is Test {
         uint256 slot = actorSlotIndex[i];
 
         address current = seenSlotOwner[id][slot];
-        uint256 key = actorKeys[bound(signerSeed, 0, actorKeys.length - 1)];
+        if (current == address(0)) return;
+        uint256 k = bound(signerSeed, 0, actorKeys.length - 1);
+        // Never the holder itself: the next key instead, so every call counts.
+        // An early return here (1 call in 4) starved this action's coverage
+        // check in a CI run (12-05).
+        if (vm.addr(actorKeys[k]) == current) k = (k + 1) % actorKeys.length;
+        uint256 key = actorKeys[k];
         address signer = vm.addr(key);
-        if (current == address(0) || signer == current) return;
         if (submitter == address(0)) submitter = address(0xCAFE);
 
         uint256 deadline = block.timestamp + 1 hours;
@@ -2086,6 +2091,15 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// `_termsNonces`'s storage slot (WoCoTicketLedgerTermsVectors pins it too).
     uint256 internal constant TERMS_NONCES_SLOT = 13;
 
+    // Each invariant runs 40 sequences of 800 calls (32,000 calls, as 64 x 500
+    // did). `afterInvariant` checks EVERY sequence for each handler action's
+    // count, and with 39 actions a 500-call sequence gives each about 13
+    // calls: an action with a 1-in-4 early return starved its check in a CI
+    // run (12-05), and one never called at all failed about once in every 25
+    // CI runs. At 800 calls each gets about 20, and both odds fall below one
+    // in a million per CI run. A longer sequence costs more per call (every
+    // check walks every event), so 40 x 800 takes about 1.5 times as long.
+
     address owner = address(0x1);
 
     function setUp() public {
@@ -2110,7 +2124,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
 
     /// Never oversell: allocation never exceeds the event's supply, whoever
     /// moved it and however. A replacement mints nothing, so this covers it too.
-    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.runs = 40
+    /// forge-config: default.invariant.depth = 800
     function invariant_NeverOversells() public view {
         uint256 n = handler.eventCount();
         for (uint256 i; i < n; ++i) {
@@ -2127,7 +2142,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// the organiser's account, and none of it on anyone else's authority: a
     /// stranger, a sponsor that is not the organiser, a key not the event's, a
     /// key it rotated away from, or a spent signature.
-    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.runs = 40
+    /// forge-config: default.invariant.depth = 800
     function invariant_TermsMoveOnlyAsAllowed() public view {
         assertFalse(handler.cutoffMovedEarlier(), "the sales cutoff moved earlier");
         assertFalse(handler.supplyAboveRegisteredLanded(), "supply was set above the registered supply");
@@ -2172,7 +2188,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// holds exactly those seats, so no seat is held twice; a GA event holds
     /// no seat at all. No mint landed on a held seat or on the other kind of
     /// event, and no seat moved without the consent it needs.
-    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.runs = 40
+    /// forge-config: default.invariant.depth = 800
     function invariant_SeatsAreHeldOnce() public view {
         assertFalse(handler.seatRuleBroken(), "a seat rule was broken");
         uint256 noSeat = ledger.NO_SEAT();
@@ -2221,7 +2238,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// exactly the one its last corrected replacement set. `slotEpochs` is
     /// exactly the number of owner changes: a note dies on every one, and on
     /// nothing else.
-    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.runs = 40
+    /// forge-config: default.invariant.depth = 800
     function invariant_ReplacementIsBounded() public view {
         assertFalse(handler.forbiddenReplacement(), "a replacement or bearer mint landed that the rules forbid");
         assertFalse(handler.replacementUsedASeat(), "a replacement minted a slot");
@@ -2265,14 +2283,16 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// note (no transfer, no holder half of a seat move), and the note lands
     /// only after the end, never on a cancelled event, never twice, and only to
     /// the holder the fingerprint names.
-    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.runs = 40
+    /// forge-config: default.invariant.depth = 800
     function invariant_CardTicketsMoveOnlyByTheirRules() public view {
         assertFalse(handler.lockedKeyBroken(), "an unheld card ticket moved on its own key");
         assertFalse(handler.noteRuleBroken(), "a note landed that the rules refuse");
     }
 
     /// The off switch is one-way.
-    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.runs = 40
+    /// forge-config: default.invariant.depth = 800
     function invariant_BearerOffSwitchIsOneWay() public view {
         if (handler.bearerMintsSeenDisabled()) {
             assertTrue(ledger.bearerMintsDisabled(), "bearer mints were switched back on");
@@ -2281,7 +2301,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
 
     /// Cancellation is one-way. Payments reads this flag to open refunds, so a
     /// cancelled event must never silently revert to live.
-    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.runs = 40
+    /// forge-config: default.invariant.depth = 800
     function invariant_CancellationIsOneWay() public view {
         uint256 n = handler.eventCount();
         for (uint256 i; i < n; ++i) {
@@ -2371,7 +2392,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// The handler tracks ownership THROUGH both transfer paths, replacement
     /// and the note, so this still fails on any rewrite that came from none of
     /// them — which is the property that was actually load-bearing all along.
-    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.runs = 40
+    /// forge-config: default.invariant.depth = 800
     function invariant_SlotsAreOnlyMovedByTheirOwner() public view {
         assertFalse(
             handler.unauthorisedTransferSucceeded(),
