@@ -383,7 +383,7 @@ contract WoCoTicketLedgerV3Test is Test {
         vm.expectEmit(true, true, true, true, address(ledger));
         emit WoCoTicketLedger.SlotTransferred(id, 1, _burner(1), _buyer(1));
         vm.expectEmit(true, true, true, true, address(ledger));
-        emit WoCoTicketLedger.SlotHandedOver(id, 1);
+        emit WoCoTicketLedger.SlotHandedOver(id, 1, _buyer(1));
         vm.prank(courier);
         ledger.handoverSlotWithSignature(id, 1, _buyer(1), _answer(1), NK, leaves, sig);
 
@@ -500,8 +500,10 @@ contract WoCoTicketLedgerV3Test is Test {
         vm.expectRevert(WoCoTicketLedger.TransferToLedger.selector);
         ledger.handoverSlotWithSignature(id, 0, address(ledger), _answer(0), NK, leaves, sig);
 
+        // To its own owner is no longer refused as such (audit 1286 L-2): the
+        // fingerprint decides, and this one names the buyer, not the one-off key.
         sig = _note(id, 0, _burner(0), BURNER);
-        vm.expectRevert(WoCoTicketLedger.TransferToSelf.selector);
+        vm.expectRevert(WoCoTicketLedger.HoldingMismatch.selector);
         ledger.handoverSlotWithSignature(id, 0, _burner(0), _answer(0), NK, leaves, sig);
     }
 
@@ -1789,7 +1791,9 @@ contract WoCoTicketLedgerV3Test is Test {
     /// Every signed type the organiser key makes, signed BEFORE a key move,
     /// is dead after the move AND after a move back to the same key: on the
     /// way back the key matches again, so only the epoch in `termsNonces`
-    /// keeps them dead (audit 1153 L-1 across accounts).
+    /// keeps them dead (audit 1153 L-1 across accounts). The way back is to
+    /// the registration key, the one return still allowed (audit 1286 L-4's
+    /// documented gap).
     function test_AccountKey_EverySignedTypeDiesOnAMoveAndAMoveBack() public {
         bytes32 id = _registerSeated();
         _sellSeated(id, 3); // card tickets in seats 0..2
@@ -1890,6 +1894,7 @@ contract WoCoTicketLedgerV3Test is Test {
         assertEq(bytes32(WoCoTicketLedger.setAccountKey.selector), bytes32(bytes4(0xad7d8c21)));
         assertEq(bytes32(WoCoTicketLedger.accountKey.selector), bytes32(bytes4(0xf5b46825)));
         assertEq(bytes32(WoCoTicketLedger.termsNonces.selector), bytes32(bytes4(0x3678006e)));
+        assertEq(bytes32(WoCoTicketLedger.bearerMinted.selector), bytes32(bytes4(0x427b807d)));
         _pin(WoCoTicketLedger.claimFor.selector, "claimFor(bytes32,address,bytes32,bytes32)");
         _pin(WoCoTicketLedger.batchClaimFor.selector, "batchClaimFor(bytes32,address[],bytes32,bytes32)");
         _pin(WoCoTicketLedger.replace.selector, "replace(bytes32,(uint256,address,uint256,address,bytes32)[])");
@@ -1929,7 +1934,7 @@ contract WoCoTicketLedgerV3Test is Test {
             WoCoTicketLedger.SlotReplaced.selector,
             keccak256("SlotReplaced(bytes32,uint256,address,address,address,address,bytes32)")
         );
-        assertEq(WoCoTicketLedger.SlotHandedOver.selector, keccak256("SlotHandedOver(bytes32,uint256)"));
+        assertEq(WoCoTicketLedger.SlotHandedOver.selector, keccak256("SlotHandedOver(bytes32,uint256,address)"));
         assertEq(WoCoTicketLedger.DelegateRetired.selector, keccak256("DelegateRetired(address,address)"));
         assertEq(WoCoTicketLedger.SlotTransferred.selector, keccak256("SlotTransferred(bytes32,uint256,address,address)"));
 
@@ -1941,6 +1946,7 @@ contract WoCoTicketLedgerV3Test is Test {
         _pin(WoCoTicketLedger.ReplacementBudgetExceeded.selector, "ReplacementBudgetExceeded()");
         _pin(WoCoTicketLedger.DelegateIsRetired.selector, "DelegateIsRetired()");
         _pin(WoCoTicketLedger.SlotHeld.selector, "SlotHeld()");
+        _pin(WoCoTicketLedger.KeyAlreadyUsed.selector, "KeyAlreadyUsed()");
 
         assertEq(
             ledger.HANDOVER_SLOT_TYPEHASH(),
@@ -1966,5 +1972,360 @@ contract WoCoTicketLedgerV3Test is Test {
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, organiser));
         vm.prank(organiser);
         ledger.disableBearerMints();
+    }
+
+    // ── audit 1286 ────────────────────────────────────────────────────────────
+
+    uint256 constant KEY_A = 0x1286A;
+    uint256 constant KEY_B = 0x1286B;
+    uint256 constant KEY_C = 0x1286C;
+
+    function _setKey(address account, address key) internal {
+        vm.prank(account);
+        ledger.setAccountKey(key);
+    }
+
+    function _keyRefused(address account, address key) internal {
+        vm.expectRevert(WoCoTicketLedger.KeyAlreadyUsed.selector);
+        vm.prank(account);
+        ledger.setAccountKey(key);
+    }
+
+    function _epoch(address account) internal view returns (uint64 epoch) {
+        (, epoch) = ledger.accountKey(account);
+    }
+
+    /// L-4: a key the account moved away from never comes back, however many
+    /// moves later; a new key always can.
+    function test_Audit1286_ReturningAccountKeyRefused() public {
+        _setKey(organiser, vm.addr(KEY_A));
+        _setKey(organiser, vm.addr(KEY_B));
+        _keyRefused(organiser, vm.addr(KEY_A));
+        _setKey(organiser, vm.addr(KEY_C));
+        _keyRefused(organiser, vm.addr(KEY_A));
+        _keyRefused(organiser, vm.addr(KEY_B));
+        (address key, uint64 epoch) = ledger.accountKey(organiser);
+        assertEq(key, vm.addr(KEY_C));
+        assertEq(epoch, 3);
+    }
+
+    /// L-4: naming the current key stays a silent no-op once it is recorded.
+    function test_Audit1286_CurrentKeyStaysANoOp() public {
+        _setKey(organiser, vm.addr(KEY_A));
+        vm.recordLogs();
+        _setKey(organiser, vm.addr(KEY_A));
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(_epoch(organiser), 1);
+    }
+
+    /// L-4: an account's first key may be its registrations' key, and is then
+    /// recorded like any other.
+    function test_Audit1286_RegistrationKeyAsFirstAccountKeyIsRecorded() public {
+        bytes32 id = _register();
+        _setKey(organiser, orgKey);
+        assertEq(ledger.getOrganiserKey(id), orgKey);
+        _setKey(organiser, vm.addr(KEY_A));
+        _keyRefused(organiser, orgKey);
+    }
+
+    /// L-4, the documented gap: a registration key that was never an account
+    /// key is not recorded, so it may still be set after a move. The app sets
+    /// its first key before its first move, which records it.
+    function test_Audit1286_UnrecordedRegistrationKeyGapPinned() public {
+        _register();
+        _setKey(organiser, vm.addr(KEY_A));
+        _setKey(organiser, orgKey);
+        assertEq(_epoch(organiser), 2);
+    }
+
+    /// L-4: the account's own address is exempt, so retiring the key to it is
+    /// a lever that can be pulled again; it never re-admits another key.
+    function test_Audit1286_SelfKeyMayReturn() public {
+        _setKey(organiser, organiser);
+        _setKey(organiser, vm.addr(KEY_A));
+        _setKey(organiser, organiser);
+        assertEq(_epoch(organiser), 3);
+        _keyRefused(organiser, vm.addr(KEY_A));
+        _setKey(organiser, vm.addr(KEY_B));
+        _setKey(organiser, organiser);
+        assertEq(_epoch(organiser), 5);
+    }
+
+    /// L-4: records are per account.
+    function test_Audit1286_UsedKeysArePerAccount() public {
+        _setKey(organiser, vm.addr(KEY_A));
+        _setKey(organiser, vm.addr(KEY_B));
+        _setKey(stranger, vm.addr(KEY_A));
+        (address key, ) = ledger.accountKey(stranger);
+        assertEq(key, vm.addr(KEY_A));
+    }
+
+    /// L-4, the review's case: a key signs an approval for a termsNonce two
+    /// ahead, the account moves away and tries to come back. The return is
+    /// refused, and the signature never lands, even once the nonce reaches the
+    /// value it named.
+    function test_Audit1286_AheadSignatureOfARemovedKeyStaysDead() public {
+        bytes32 id = _register();
+        _sell(id, 3);
+        _setKey(organiser, vm.addr(KEY_A));
+        uint256 n = ledger.termsNonces(id);
+
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+        uint256 snap = vm.snapshotState();
+        vm.startPrank(organiser);
+        ledger.revokeSignatures(id);
+        ledger.revokeSignatures(id);
+        vm.stopPrank();
+        assertEq(ledger.termsNonces(id), n + 2);
+        bytes memory ahead = _sign(KEY_A, ledger.replaceApprovalDigest(id, delegate, a.budget, a.issuedAt, a.deadline));
+        vm.revertToState(snap);
+        assertEq(ledger.termsNonces(id), n);
+
+        _setKey(organiser, vm.addr(KEY_B));
+        _keyRefused(organiser, vm.addr(KEY_A));
+        vm.prank(organiser);
+        ledger.revokeSignatures(id);
+        assertEq(ledger.termsNonces(id), n + 2);
+
+        WoCoTicketLedger.Replacement[] memory items = _items(id, 0, _replaced(0), bytes32(0));
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, a, ahead);
+    }
+
+    /// A one-ticket card batch minted straight onto buyer `i`'s holder key.
+    function _sellOntoHolder(bytes32 id) internal returns (uint256 s, bytes32[] memory leaves) {
+        s = _nextSlot(id);
+        leaves = _order(s, 1);
+        address[] memory owners = new address[](1);
+        owners[0] = _buyer(s);
+        vm.prank(sponsor);
+        ledger.batchClaimBearer(id, owners, ORDER, _root(leaves));
+    }
+
+    /// The only log of an in-place note is `SlotHandedOver` naming the holder.
+    function _assertOnlyHandedOver(bytes32 id, uint256 s, address holder) internal {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1, "one log");
+        assertEq(logs[0].topics[0], WoCoTicketLedger.SlotHandedOver.selector);
+        assertEq(logs[0].topics[1], id);
+        assertEq(logs[0].topics[2], bytes32(s));
+        assertEq(logs[0].topics[3], bytes32(uint256(uint160(holder))));
+    }
+
+    /// L-2: a card ticket minted onto its buyer's own holder key takes its
+    /// note in place (batch root path): same owner, now held, both counters
+    /// moved, `SlotHandedOver` alone.
+    function test_Audit1286_NoteLandsInPlaceByTheBatchRoot() public {
+        bytes32 id = _register();
+        (uint256 s, bytes32[] memory leaves) = _sellOntoHolder(id);
+        uint256 nonce = ledger.transferNonces(id, s);
+        uint256 epoch = ledger.slotEpochs(id, s);
+        vm.warp(END_TS);
+        bytes memory sig = _note(id, s, _buyer(s), BUYER + s);
+        vm.recordLogs();
+        vm.prank(courier);
+        ledger.handoverSlotWithSignature(id, s, _buyer(s), _answer(s), NK, leaves, sig);
+        _assertOnlyHandedOver(id, s, _buyer(s));
+        assertEq(ledger.slotOwner(id, s), _buyer(s));
+        assertTrue(_held(id, s));
+        assertEq(ledger.transferNonces(id, s), nonce + 1);
+        assertEq(ledger.slotEpochs(id, s), epoch + 1);
+    }
+
+    /// L-2: the same through a replacement's stored leaf, with no leaf list.
+    function test_Audit1286_NoteLandsInPlaceByTheSlotLeaf() public {
+        bytes32 id = _register();
+        _sell(id, 1);
+        _replace(id, 0, _buyer(5), _buyerLeaf(5));
+        vm.warp(END_TS);
+        bytes memory sig = _note(id, 0, _buyer(5), BUYER + 5);
+        vm.recordLogs();
+        ledger.handoverSlotWithSignature(id, 0, _buyer(5), _answer(5), NK, new bytes32[](0), sig);
+        _assertOnlyHandedOver(id, 0, _buyer(5));
+        assertEq(ledger.slotOwner(id, 0), _buyer(5));
+        assertTrue(_held(id, 0));
+    }
+
+    /// L-2: in place, the fingerprint still decides: a holder key the leaf
+    /// does not name is refused.
+    function test_Audit1286_InPlaceNoteStillNeedsTheFingerprint() public {
+        bytes32 id = _register();
+        (uint256 s, bytes32[] memory leaves) = _sellOntoHolder(id);
+        vm.warp(END_TS);
+        bytes memory sig = _note(id, s, _buyer(s), BUYER + s);
+        vm.expectRevert(WoCoTicketLedger.HoldingMismatch.selector);
+        ledger.handoverSlotWithSignature(id, s, _buyer(s), _answer(s + 1), NK, leaves, sig);
+    }
+
+    /// L-2: a transfer the holder signed while the slot was locked dies with
+    /// the in-place note; the holder moves it freely after; a second note is
+    /// refused.
+    function test_Audit1286_InPlaceNoteKillsALockedTransferSignature() public {
+        bytes32 id = _register();
+        (uint256 s, bytes32[] memory leaves) = _sellOntoHolder(id);
+        vm.warp(END_TS);
+        uint256 deadline = _deadline();
+        bytes memory early = _sign(BUYER + s, ledger.transferSlotDigest(id, s, stranger, deadline));
+        bytes memory sig = _note(id, s, _buyer(s), BUYER + s);
+        ledger.handoverSlotWithSignature(id, s, _buyer(s), _answer(s), NK, leaves, sig);
+
+        vm.expectRevert(WoCoTicketLedger.NotSlotOwner.selector);
+        ledger.transferSlotWithSignature(id, s, stranger, deadline, early);
+
+        sig = _note(id, s, _buyer(s), BUYER + s);
+        vm.expectRevert(WoCoTicketLedger.SlotHeld.selector);
+        ledger.handoverSlotWithSignature(id, s, _buyer(s), _answer(s), NK, leaves, sig);
+
+        vm.prank(_buyer(s));
+        ledger.transferSlot(id, s, stranger);
+        assertEq(ledger.slotOwner(id, s), stranger);
+    }
+
+    /// L-1: a replacement with zero keeps the stored leaf, not the order's: the
+    /// original buyer's note is refused, the stored one's lands. Its log says 0.
+    function test_Audit1286_ZeroLeafKeepsTheStoredLeaf() public {
+        bytes32 id = _register();
+        (, bytes32[] memory leaves) = _sell(id, 1);
+        _replace(id, 0, _replaced(0), _buyerLeaf(5));
+        address next = vm.addr(REPLACED + 100);
+        WoCoTicketLedger.Replacement[] memory items = _items(id, 0, next, bytes32(0));
+        vm.expectEmit(true, true, true, true, address(ledger));
+        emit WoCoTicketLedger.SlotReplaced(id, 0, _replaced(0), next, organiser, address(0), bytes32(0));
+        vm.prank(organiser);
+        ledger.replace(id, items);
+        _assertHolding(id, 0, 0, _root(leaves), _buyerLeaf(5));
+
+        vm.warp(END_TS);
+        bytes memory sig = _note(id, 0, _buyer(0), REPLACED + 100);
+        vm.expectRevert(WoCoTicketLedger.HoldingMismatch.selector);
+        ledger.handoverSlotWithSignature(id, 0, _buyer(0), _answer(0), NK, leaves, sig);
+        sig = _note(id, 0, _buyer(5), REPLACED + 100);
+        ledger.handoverSlotWithSignature(id, 0, _buyer(5), _answer(5), NK, new bytes32[](0), sig);
+        assertEq(ledger.slotOwner(id, 0), _buyer(5));
+    }
+
+    /// L-1: passing the order's own leaf restores the original buyer, whose
+    /// receipt then lands with no leaf list.
+    function test_Audit1286_ExplicitOrderLeafRestoresTheBuyer() public {
+        bytes32 id = _register();
+        _sell(id, 1);
+        _replace(id, 0, _replaced(0), _buyerLeaf(5));
+        _replace(id, 0, vm.addr(REPLACED + 100), _buyerLeaf(0));
+        vm.warp(END_TS);
+        bytes memory sig = _note(id, 0, _buyer(0), REPLACED + 100);
+        ledger.handoverSlotWithSignature(id, 0, _buyer(0), _answer(0), NK, new bytes32[](0), sig);
+        assertEq(ledger.slotOwner(id, 0), _buyer(0));
+    }
+
+    function _directs(uint256 base, uint256 n) internal pure returns (address[] memory owners) {
+        owners = new address[](n);
+        for (uint256 i; i < n; ++i) owners[i] = address(uint160(0xD0000 + base + i));
+    }
+
+    /// L-3: the ceiling is 10% of CARD tickets: 1,000 direct and 100 card
+    /// tickets allow a delegate 10 swaps, not 110.
+    function test_Audit1286_CeilingFollowsCardMintsOnly() public {
+        bytes32 id = _register(1100);
+        vm.startPrank(sponsor);
+        for (uint256 b; b < 10; ++b) ledger.batchClaimFor(id, _directs(b * 100, 100), ORDER, keccak256("d"));
+        vm.stopPrank();
+        _sell(id, 100);
+        assertEq(ledger.bearerMinted(id), 100);
+
+        WoCoTicketLedger.Replacement[] memory ten = new WoCoTicketLedger.Replacement[](10);
+        for (uint256 i; i < 10; ++i) ten[i] = _item(id, 1000 + i, _replaced(1000 + i), bytes32(0));
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(50);
+        bytes memory sig = _approvalSig(id, delegate, a);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, ten, a, sig);
+
+        WoCoTicketLedger.Replacement[] memory items = _items(id, 1010, _replaced(1010), bytes32(0));
+        vm.expectRevert(WoCoTicketLedger.ReplacementBudgetExceeded.selector);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, a, sig);
+    }
+
+    /// L-3: with fewer than ten card tickets the ceiling is still one.
+    function test_Audit1286_CeilingFloorIsOne() public {
+        bytes32 id = _register();
+        _direct(id, stranger);
+        _sell(id, 5);
+        _replaceApproved(id, 1, 5);
+        WoCoTicketLedger.Replacement[] memory items = _items(id, 2, _replaced(2), bytes32(0));
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+        bytes memory sig = _approvalSig(id, delegate, a);
+        vm.expectRevert(WoCoTicketLedger.ReplacementBudgetExceeded.selector);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, a, sig);
+    }
+
+    /// L-3: both card mints count their tickets; the three direct mints count
+    /// none; an unknown event has no count.
+    function test_Audit1286_BearerMintedCountsCardMintsOnly() public {
+        bytes32 id = _register();
+        bytes32 seated = _registerSeated();
+        _direct(id, stranger);
+        vm.prank(sponsor);
+        ledger.batchClaimFor(id, _directs(0, 2), ORDER, keccak256("d"));
+        _sell(id, 3);
+        assertEq(ledger.bearerMinted(id), 3);
+
+        uint256[] memory seats = new uint256[](2);
+        seats[0] = 0;
+        seats[1] = 1;
+        vm.prank(sponsor);
+        ledger.batchClaimSeats(seated, _directs(10, 2), seats, ORDER, keccak256("d"));
+        assertEq(ledger.bearerMinted(seated), 0);
+        _sellSeated(seated, 4);
+        assertEq(ledger.bearerMinted(seated), 4);
+
+        vm.expectRevert(WoCoTicketLedger.EventNotFound.selector);
+        ledger.bearerMinted(keccak256("no such event"));
+    }
+
+    /// L-3: the count shares the event's first storage word with its
+    /// neighbours and disturbs none of them.
+    function test_Audit1286_BearerMintedPacksIntoSlotZero() public {
+        bytes32 id = _registerSeated();
+        _sellSeated(id, 3);
+        uint256 word = uint256(vm.load(address(ledger), keccak256(abi.encode(id, uint256(5)))));
+        assertEq(uint64(word), SUPPLY, "totalSupply");
+        assertEq(uint64(word >> 64), 3, "nextSlot");
+        assertEq(uint64(word >> 128), END_TS, "eventEndTs");
+        assertEq(uint8(word >> 192), 1, "exists");
+        assertEq(uint8(word >> 200), 0, "cancelled");
+        assertEq(uint8(word >> 208), 1, "seated");
+        assertEq(uint40(word >> 216), 3, "bearerMinted");
+    }
+
+    /// L-3: an address ever made a sponsor can never act as a delegate: the
+    /// constructor's sponsor, one added later, and one removed again. A
+    /// removal call on a non-sponsor retires nothing.
+    function test_Audit1286_SponsorsCanNeverBeDelegates() public {
+        assertTrue(ledger.retiredDelegates(sponsor));
+        address later = address(0x5905);
+        vm.expectEmit(true, true, true, true, address(ledger));
+        emit WoCoTicketLedger.DelegateRetired(later, owner);
+        vm.prank(owner);
+        ledger.addSponsor(later, 10);
+        vm.prank(owner);
+        ledger.removeSponsor(later);
+        vm.prank(owner);
+        ledger.removeSponsor(delegate);
+        assertFalse(ledger.retiredDelegates(delegate));
+
+        bytes32 id = _register();
+        _sell(id, 3);
+        address[2] memory sponsors = [sponsor, later];
+        for (uint256 i; i < 2; ++i) {
+            WoCoTicketLedger.Replacement[] memory items = _items(id, 0, _replaced(0), bytes32(0));
+            WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+            bytes memory sig = _approvalSig(id, sponsors[i], a);
+            vm.expectRevert(WoCoTicketLedger.DelegateIsRetired.selector);
+            vm.prank(sponsors[i]);
+            ledger.replaceApproved(id, items, a, sig);
+        }
+        _replaceApproved(id, 0, 5);
     }
 }

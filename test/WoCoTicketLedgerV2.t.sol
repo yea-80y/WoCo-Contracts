@@ -872,7 +872,10 @@ contract WoCoTicketLedgerV2Test is Test {
 
     /// A key move, and a move back, kill every signature made before, on every
     /// event of the account: the nonce half (epoch) is what kills it on the
-    /// way back, since by then the key matches again.
+    /// way back, since by then the key matches again. The way back is to the
+    /// REGISTRATION key, never an account key: the one return `setAccountKey`
+    /// still allows (audit 1286 L-4's documented gap); an account key's
+    /// return is refused outright.
     function test_AccountKey_MoveBackRevivesNothingOnAnyEvent() public {
         bytes32 a = _register();
         bytes32 b = _register();

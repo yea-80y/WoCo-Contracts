@@ -219,6 +219,22 @@ contract LedgerHandler is Test {
     /// Each organiser account's account key and epoch, as the handler set them.
     mapping(address => address) public accountKeyGhost;
     mapping(address => uint64) public accountEpochGhost;
+    /// Every key each account has set (never its own address): the ledger
+    /// must refuse each one again (audit 1286 L-4).
+    mapping(address => mapping(address => bool)) public usedKeyGhost;
+    mapping(address => address[]) internal usedKeysOf;
+    /// Set if a recorded key was set again, or a move to an unrecorded key
+    /// was refused.
+    bool public usedKeyCameBack;
+    bool public keyMoveRefusedWrongly;
+    uint256 public usedKeyReturnAttempts;
+    /// Notes that landed on a slot already on its holder's key (audit 1286 L-2).
+    uint256 public inPlaceNotes;
+    /// Card tickets minted per event, as the handler minted them.
+    mapping(bytes32 => uint256) public bearerCountGhost;
+    /// Fresh organiser keys and fresh organiser accounts, never used before.
+    uint256 internal nextFreshKey = 0xF00000;
+    uint256 internal nextFreshAccount;
     /// A key the event's key rotated away from, kept to prove it lost its power.
     mapping(bytes32 => uint256) internal retiredKey;
     bytes32[] internal rotatedEvents;
@@ -645,10 +661,10 @@ contract LedgerHandler is Test {
     }
 
     /// Whether the delegate may make one more replacement on `id`: the total
-    /// stays within `REPLACE_CEILING_PERCENT`% of the tickets minted, at least 1.
+    /// stays within `REPLACE_CEILING_PERCENT`% of the CARD tickets minted, at
+    /// least 1.
     function _delegateHasRoom(bytes32 id) internal view returns (bool) {
-        (, uint64 minted, , ) = ledger.getEvent(id);
-        uint256 ceiling = uint256(minted) * ledger.REPLACE_CEILING_PERCENT() / 100;
+        uint256 ceiling = bearerCountGhost[id] * ledger.REPLACE_CEILING_PERCENT() / 100;
         if (ceiling == 0) ceiling = 1;
         return ledger.replacementsUsed(id, DELEGATE) + 1 <= ceiling;
     }
@@ -1176,6 +1192,37 @@ contract LedgerHandler is Test {
         _deliver(id, slot, submitter);
     }
 
+    /// A card ticket minted straight onto its buyer's holder key takes its
+    /// note in place: same owner, now held, counters moved (audit 1286 L-2).
+    /// The invariants check `held` against the notes and `slotEpochs` against
+    /// the moves, so a slot left locked, or a phantom move, shows there.
+    function handoverInPlace(uint256 seed, address submitter) external {
+        if (bearerMintsSeenDisabled) return;
+        bytes32 id = _registerEnding();
+        address holder = vm.addr(actorKeys[seed % actorKeys.length]);
+        address answer = address(uint160(uint256(keccak256(abi.encode("in-place-answer", id, seed)))));
+        bytes32 nk = keccak256(abi.encode("in-place-nk", id, seed));
+        bytes32 leaf = keccak256(abi.encode(LEAF_TAG, holder, answer, nk));
+        bytes32 root = keccak256(abi.encodePacked(leaf));
+        address[] memory owners = new address[](1);
+        owners[0] = holder;
+        uint256 s;
+        try ledger.batchClaimBearer(id, owners, bytes32(uint256(23)), root) returns (uint256 f) {
+            s = f;
+        } catch {
+            return;
+        }
+        noteRoot[id][s] = root;
+        _recordBearer(id, s, holder);
+        noteHolder[id][s] = holder;
+        noteAnswer[id][s] = answer;
+        noteNk[id][s] = nk;
+        noteFirst[id][s] = s + 1;
+        noteLeaves[id][s].push(leaf);
+        vm.warp(block.timestamp + 1);
+        if (_deliver(id, s, submitter)) inPlaceNotes++;
+    }
+
     function _deliver(bytes32 id, uint256 slot, address submitter) internal returns (bool) {
         address to = noteHolder[id][slot];
         bytes memory sig = _sign(keyOf[seenSlotOwner[id][slot]], ledger.handoverSlotDigest(id, slot, to));
@@ -1448,10 +1495,7 @@ contract LedgerHandler is Test {
         }
         if (!found) {
             id = _registerFresh(address(this));
-            address current = expectedKey[id];
-            address next = vm.addr(orgKeys[2]);
-            if (next == current) next = vm.addr(orgKeys[0]);
-            if (!_moveAccountKey(address(this), next)) return;
+            if (!_moveAccountKey(address(this), _freshKey())) return;
         }
         uint64 supply = _nextSupply(id, supplySeed);
         uint256 issued = block.timestamp;
@@ -1512,22 +1556,23 @@ contract LedgerHandler is Test {
         } catch {}
     }
 
-    /// A signature the event's current key made BEFORE its account moved the
-    /// key away and back. The key matches again, so only the account's epoch
-    /// in `termsNonces` refuses it. Must always revert.
-    function replayAcrossKeyMove(uint256 keySeed, uint256 supplySeed, address submitter) external {
-        bytes32 id = _registerFresh(address(this));
+    /// A signature the event's key made BEFORE its account moved the key away
+    /// and back. Back is to the event's REGISTRATION key, on a fresh account
+    /// with no key yet: the one return the ledger allows (audit 1286 L-4's
+    /// documented gap; an account key's return is refused, `returnToUsedKey`).
+    /// The key matches again, so only the account's epoch in `termsNonces`
+    /// refuses it. Must always revert.
+    function replayAcrossKeyMove(uint256 supplySeed, address submitter) external {
+        address account = address(uint160(0xACC0000 + ++nextFreshAccount));
+        bytes32 id = _registerFresh(account);
         address current = expectedKey[id];
         uint64 supply = _nextSupply(id, supplySeed);
         if (supply == 0) return;
         uint256 issued = block.timestamp;
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _sign(keyOf[current], ledger.setSupplyDigest(id, supply, issued, deadline));
-        uint256 k = bound(keySeed, 0, orgKeys.length - 1);
-        address away = vm.addr(orgKeys[k]);
-        if (away == current) away = vm.addr(orgKeys[(k + 1) % orgKeys.length]);
-        if (!_moveAccountKey(address(this), away)) return;
-        if (!_moveAccountKey(address(this), current)) return;
+        if (!_moveAccountKey(account, _freshKey())) return;
+        if (!_moveAccountKey(account, current)) return;
         preMoveReplayAttempts++;
         vm.prank(submitter == address(0) ? address(0xCAFE) : submitter);
         try ledger.setSupplyWithSignature(id, supply, issued, deadline, sig) {
@@ -1549,30 +1594,63 @@ contract LedgerHandler is Test {
         _moveAccountKey(address(this), current);
     }
 
-    /// The organiser's account moves its account key to another organiser
-    /// key: every event it organises follows. The key each event leaves is
-    /// kept, to prove it loses every power.
+    /// A key never used before, whose private key the handler holds.
+    function _freshKey() internal returns (address a) {
+        uint256 k = nextFreshKey++;
+        a = vm.addr(k);
+        keyOf[a] = k;
+    }
+
+    /// The organiser's account moves its account key: every event it
+    /// organises follows. The key each event leaves is kept, to prove it
+    /// loses every power. Mostly a fresh key; one call in four one of the
+    /// registration keys, which lands only if the account never set it.
     function rotateKey(uint256 eventIndex, uint256 keySeed) external {
         if (eventIds.length == 0) return;
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
-        address current = expectedKey[id];
-        uint256 k = bound(keySeed, 0, orgKeys.length - 1);
-        address next = vm.addr(orgKeys[k]);
-        if (next == current) next = vm.addr(orgKeys[(k + 1) % orgKeys.length]);
+        address next = keySeed % 4 == 0 ? vm.addr(orgKeys[(keySeed >> 2) % orgKeys.length]) : _freshKey();
         _moveAccountKey(stamped[id].organiser, next);
+    }
+
+    /// The account names a key it moved away from: the ledger must refuse it
+    /// (audit 1286 L-4), however long ago. Moves twice first when the account
+    /// has no earlier key to name.
+    function returnToUsedKey(uint256 orgSeed, uint256 pick) external {
+        address org = orgSeed & 1 == 0 ? address(this) : ORGANISER_B;
+        if (usedKeysOf[org].length < 2) {
+            if (!_moveAccountKey(org, _freshKey())) return;
+            if (!_moveAccountKey(org, _freshKey())) return;
+        }
+        address[] storage used = usedKeysOf[org];
+        uint256 i = bound(pick, 0, used.length - 1);
+        if (used[i] == accountKeyGhost[org]) i = (i + 1) % used.length;
+        usedKeyReturnAttempts++;
+        _moveAccountKey(org, used[i]);
     }
 
     /// `organiser` sets its account key to `next`; on success every event it
     /// organises now expects `next`, and each one that had another key keeps
     /// that key as retired. A repeat of the current account key moves nothing.
     function _moveAccountKey(address organiser, address next) internal returns (bool moved) {
+        address current = accountKeyGhost[organiser];
+        // A key the account set before must be refused, unless it is the
+        // current one (a no-op) or the account itself (exempt).
+        bool mustRefuse = next != current && next != organiser && usedKeyGhost[organiser][next];
         vm.prank(organiser);
         try ledger.setAccountKey(next) {
             moved = true;
         } catch {
+            // Zero and the ledger are never named here: the only refusal left
+            // is a recorded key.
+            if (!mustRefuse) keyMoveRefusedWrongly = true;
             return false;
         }
-        if (accountKeyGhost[organiser] == next) return true;
+        if (mustRefuse) usedKeyCameBack = true;
+        if (next != organiser && !usedKeyGhost[organiser][next]) {
+            usedKeyGhost[organiser][next] = true;
+            usedKeysOf[organiser].push(next);
+        }
+        if (current == next) return true;
         accountKeyGhost[organiser] = next;
         accountEpochGhost[organiser]++;
         keyRotations++;
@@ -2008,6 +2086,7 @@ contract LedgerHandler is Test {
         if (accountReplacements == 0 || keyReplacements == 0 || signedReplacements == 0) return;
         if (approvedReplacements == 0 || unauthorisedReplacementAttempts == 0) return;
         if (notesMade == 0 || unauthorisedNoteAttempts == 0 || lockedKeyAttempts == 0) return;
+        if (inPlaceNotes == 0) return;
         vm.prank(ledgerOwner);
         ledger.disableBearerMints();
         bearerMintsSeenDisabled = true;
@@ -2035,6 +2114,7 @@ contract LedgerHandler is Test {
     function _recordBearer(bytes32 id, uint256 slot, address owner) internal {
         _recordSlot(id, slot, owner);
         seenBearer[id][slot] = true;
+        bearerCountGhost[id]++;
         bearerSlotEvent.push(id);
         bearerSlotIndex.push(slot);
     }
@@ -2093,11 +2173,11 @@ contract WoCoTicketLedgerInvariantTest is Test {
 
     // Each invariant runs 40 sequences of 800 calls (32,000 calls, as 64 x 500
     // did). `afterInvariant` checks EVERY sequence for each handler action's
-    // count, and with 39 actions a 500-call sequence gives each about 13
+    // count, and with 39 actions a 500-call sequence gave each about 13
     // calls: an action with a 1-in-4 early return starved its check in a CI
     // run (12-05), and one never called at all failed about once in every 25
-    // CI runs. At 800 calls each gets about 20, and both odds fall below one
-    // in a million per CI run. A longer sequence costs more per call (every
+    // CI runs. At 800 calls each of the 41 actions gets about 19.5, and both
+    // odds fall below one in a million per CI run. A longer sequence costs more per call (every
     // check walks every event), so 40 x 800 takes about 1.5 times as long.
 
     address owner = address(0x1);
@@ -2151,6 +2231,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
         assertFalse(handler.lapsedCutoffExtended(), "a cutoff that had passed was moved");
         assertFalse(handler.unauthorisedTermsLanded(), "terms changed without the organiser's authority");
         assertFalse(handler.keyMovedByOutsider(), "someone but the organiser's account moved its key");
+        assertFalse(handler.usedKeyCameBack(), "an account set a key it had moved away from");
+        assertFalse(handler.keyMoveRefusedWrongly(), "a move to a key the account never set was refused");
         uint256 n = handler.eventCount();
         for (uint256 i; i < n; ++i) {
             bytes32 id = handler.eventIds(i);
@@ -2246,11 +2328,17 @@ contract WoCoTicketLedgerInvariantTest is Test {
         assertFalse(handler.unauthorisedReplacementLanded(), "a replacement landed without the organiser's authority");
         address delegate = handler.DELEGATE();
         address retired = handler.RETIRED_DELEGATE();
+        // No key is ever both sponsor and delegate (audit 1286 L-3).
+        assertTrue(ledger.retiredDelegates(address(handler)), "a sponsor can act as a delegate");
+        assertTrue(ledger.retiredDelegates(address(0xDEAD)), "the constructor's sponsor can act as a delegate");
+        assertFalse(ledger.authorisedSponsors(delegate), "the delegate is a sponsor");
         uint256 n = handler.eventCount();
         for (uint256 i; i < n; ++i) {
             bytes32 id = handler.eventIds(i);
-            (, uint64 minted, , ) = ledger.getEvent(id);
-            uint256 ceiling = uint256(minted) * ledger.REPLACE_CEILING_PERCENT() / 100;
+            // The ceiling's base is the CARD tickets minted, as the handler minted them.
+            uint256 cards = handler.bearerCountGhost(id);
+            assertEq(ledger.bearerMinted(id), cards, "bearerMinted is not the card tickets minted");
+            uint256 ceiling = cards * ledger.REPLACE_CEILING_PERCENT() / 100;
             if (ceiling == 0) ceiling = 1;
             uint256 used = ledger.replacementsUsed(id, delegate);
             assertEq(used, handler.approvedUsed(id), "the delegate's count is not what landed");
@@ -2364,6 +2452,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
         assertGt(handler.retiredKeyAttempts(), 0, "campaign never tried a rotated-away key");
         assertGt(handler.preMoveReplayAttempts(), 0, "campaign never replayed a signature across a key move and back");
         assertGt(handler.accountKeyRepeats(), 0, "campaign never retried an account key it already had");
+        assertGt(handler.usedKeyReturnAttempts(), 0, "campaign never tried an account key it had moved away from");
+        assertGt(handler.inPlaceNotes(), 0, "campaign never landed a note in place");
         assertGt(handler.termsReplayAttempts(), 0, "campaign never replayed a spent terms signature");
         assertGt(handler.outsiderKeyMoveAttempts(), 0, "campaign never tried to move a key from outside");
         assertGt(handler.seatMints(), 0, "campaign never minted seats");
