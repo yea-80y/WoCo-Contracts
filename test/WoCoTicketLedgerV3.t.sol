@@ -596,7 +596,10 @@ contract WoCoTicketLedgerV3Test is Test {
     /// could hash to a leaf only with `leaves[0]` the tag. Even a root that IS
     /// a valid leaf passes neither as the list [tag, holder, answer, nk] (its
     /// position holds the tag) nor as the one-entry list [leaf] (which hashes
-    /// to something else).
+    /// to something else). Position 3 of that list opens only when the nk word
+    /// is itself a leaf (Fable, code sign-off): the root chooser's doing, and a
+    /// chooser can name any holder anyway. Hence never store a hash of buyer-
+    /// supplied words as a root.
     function test_Note_AListNeverPassesAsALeaf() public {
         bytes32 id = _register();
         bytes32 leaf = _buyerLeaf(0);
@@ -819,6 +822,10 @@ contract WoCoTicketLedgerV3Test is Test {
         vm.prank(_burner(0));
         ledger.transferSlot(id, s, stranger);
         assertEq(ledger.slotOwner(id, s), stranger);
+        // A transfer is an owner change: the epoch moves (so a stale note or
+        // swap dies) and the slot is held from then on.
+        assertEq(ledger.slotEpochs(id, s), 1);
+        assertTrue(_held(id, s));
     }
 
     /// The two-signature seat move cannot be a kept key's back door: on an
@@ -848,6 +855,20 @@ contract WoCoTicketLedgerV3Test is Test {
         ledger.reseatWithSignature(id, 0, 5, t, deadline, orgSig, kept);
         assertFalse(_held(id, 0));
         assertEq(ledger.seatOf(id, 0), 0);
+
+        // After the end too: the lock is read before the event's clock, so the
+        // refusal is the lock, not `SalesClosed`.
+        vm.warp(END_TS);
+        t = block.timestamp;
+        deadline = _deadline();
+        kept = _sign(BURNER, ledger.reseatDigest(id, 0, 5, t, deadline));
+        orgSig = _sign(ORG_KEY, ledger.reseatDigest(id, 0, 5, t, deadline));
+        vm.expectRevert(WoCoTicketLedger.BearerSlotLocked.selector);
+        vm.prank(organiser);
+        ledger.reseat(id, 0, 5, t, deadline, kept);
+        vm.expectRevert(WoCoTicketLedger.BearerSlotLocked.selector);
+        ledger.reseatWithSignature(id, 0, 5, t, deadline, orgSig, kept);
+        assertFalse(_held(id, 0));
     }
 
     // ── replacement (spec §8): every form ─────────────────────────────────────
@@ -1256,6 +1277,20 @@ contract WoCoTicketLedgerV3Test is Test {
         assertEq(ledger.slotOwner(id, 4), _burner(4));
     }
 
+    /// A list of exactly `MAX_BATCH` lands whole (Fable, code sign-off: only
+    /// the 101 refusal was pinned, so the bound could tighten unseen).
+    function test_Replace_AFullListOfOneHundredLands() public {
+        bytes32 id = _register(200);
+        _sell(id, 100);
+        WoCoTicketLedger.Replacement[] memory items = new WoCoTicketLedger.Replacement[](100);
+        for (uint256 s; s < 100; ++s) items[s] = _item(id, s, _replaced(s), bytes32(0));
+        vm.prank(organiser);
+        ledger.replace(id, items);
+        assertEq(ledger.slotOwner(id, 0), _replaced(0));
+        assertEq(ledger.slotOwner(id, 99), _replaced(99));
+        assertEq(ledger.slotEpochs(id, 99), 1);
+    }
+
     /// Each entry is bound to the owner and epoch the caller read: a raced
     /// call reverts `StaleReplacement` rather than swap a ticket it did not
     /// mean to, and the whole list with it.
@@ -1339,6 +1374,10 @@ contract WoCoTicketLedgerV3Test is Test {
         if (err == bytes4(0)) {
             uint256 snap = vm.snapshotState();
             _replace(id, 0, _replaced(0), bytes32(0));
+            vm.revertToState(snap);
+            snap = vm.snapshotState();
+            bytes memory controlSig = _replaceSig(id, 0, _replaced(0), bytes32(0));
+            ledger.replaceWithSignature(id, 0, _replaced(0), 0, block.timestamp, _deadline(), controlSig);
             vm.revertToState(snap);
             snap = vm.snapshotState();
             _replaceApproved(id, 0, 5);
@@ -1529,6 +1568,19 @@ contract WoCoTicketLedgerV3Test is Test {
         vm.expectRevert(WoCoTicketLedger.DeadlineTooFar.selector);
         vm.prank(organiser);
         ledger.reseat(id, 0, 7, t, t + 7 hours, late);
+
+        // Expired, and post-dated.
+        vm.warp(t + 2 hours);
+        bytes memory expired = _sign(BUYER, ledger.reseatDigest(id, 0, 7, t, t + 1 hours));
+        vm.expectRevert(WoCoTicketLedger.SignatureExpired.selector);
+        vm.prank(organiser);
+        ledger.reseat(id, 0, 7, t, t + 1 hours, expired);
+        uint256 ahead = block.timestamp + 1;
+        bytes memory early = _sign(BUYER, ledger.reseatDigest(id, 0, 7, ahead, ahead + 1 hours));
+        vm.expectRevert(WoCoTicketLedger.SignatureNotYetValid.selector);
+        vm.prank(organiser);
+        ledger.reseat(id, 0, 7, ahead, ahead + 1 hours, early);
+        assertEq(ledger.seatOf(id, 0), 5);
     }
 
     /// An organiser that retires its key onto its own account
@@ -1538,11 +1590,19 @@ contract WoCoTicketLedgerV3Test is Test {
     function test_DirectForms_SurviveRetiringTheKeyOntoTheAccount() public {
         bytes32 id = _registerSeated();
         _sellSeated(id, 3);
+        _directSeat(id, _buyer(3), 3); // slot 3, a direct ticket in seat 3
+        uint256 t = block.timestamp;
+        uint256 deadline = _deadline();
+        // A standing approval signed while the key was live.
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+        bytes memory approval = _approvalSig(id, delegate, a);
+
         vm.prank(organiser);
         ledger.setOrganiserKey(_ids(id), organiser);
         assertEq(ledger.getOrganiserKey(id), organiser);
-        uint256 t = block.timestamp;
-        uint256 deadline = _deadline();
+        // The holder's half binds `termsNonces` too, so it is signed after the
+        // key move (one signed before it died with it).
+        bytes memory holderSig = _sign(BUYER + 3, ledger.reseatDigest(id, 3, 8, t, deadline));
 
         bytes memory sig = _replaceSig(id, 0, _replaced(0), bytes32(0));
         vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
@@ -1550,14 +1610,31 @@ contract WoCoTicketLedgerV3Test is Test {
         sig = _sign(ORG_KEY, ledger.reseatBearerDigest(id, 1, 7, t, deadline));
         vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
         ledger.reseatBearerWithSignature(id, 1, 7, t, deadline, sig);
+        sig = _sign(ORG_KEY, ledger.reseatDigest(id, 3, 8, t, deadline));
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        ledger.reseatWithSignature(id, 3, 8, t, deadline, sig, holderSig);
 
         WoCoTicketLedger.Replacement[] memory items = _items(id, 0, _replaced(0), bytes32(0));
+        // The approval dies with the key (its termsNonce moved too): the
+        // account cannot name a delegate at all now.
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, a, approval);
+        WoCoTicketLedger.ReplaceApprovalTerms memory fresh = _approval(5);
+        approval = _approvalSig(id, delegate, fresh);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, fresh, approval);
+
         vm.expectRevert(WoCoTicketLedger.NotOrganiser.selector);
         vm.prank(orgKey);
         ledger.replace(id, items);
         vm.expectRevert(WoCoTicketLedger.NotOrganiser.selector);
         vm.prank(orgKey);
         ledger.reseatBearer(id, 1, 7);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiser.selector);
+        vm.prank(orgKey);
+        ledger.reseat(id, 3, 8, t, deadline, holderSig);
 
         vm.expectEmit(true, true, true, true, address(ledger));
         emit WoCoTicketLedger.SlotReplaced(id, 0, _burner(0), _replaced(0), organiser, address(0), bytes32(0));
@@ -1565,8 +1642,76 @@ contract WoCoTicketLedgerV3Test is Test {
         ledger.replace(id, items);
         vm.prank(organiser);
         ledger.reseatBearer(id, 1, 7);
+        vm.prank(organiser);
+        ledger.reseat(id, 3, 8, t, deadline, holderSig);
         assertEq(ledger.slotOwner(id, 0), _replaced(0));
         assertEq(ledger.seatOf(id, 1), 7);
+        assertEq(ledger.seatOf(id, 3), 8);
+    }
+
+    /// A direct (not card) seated ticket to `to` in `seat`.
+    function _directSeat(bytes32 id, address to, uint256 seat) internal {
+        address[] memory owners = new address[](1);
+        owners[0] = to;
+        uint256[] memory seats = new uint256[](1);
+        seats[0] = seat;
+        vm.prank(sponsor);
+        ledger.batchClaimSeats(id, owners, seats, ORDER, keccak256("direct-seat"));
+    }
+
+    /// The swap and the approval are bound to this ledger's domain, as the
+    /// note is (`test_Note_BoundToThisDomain`): version 2, another chain or a
+    /// second deployment signing the same struct are all refused.
+    function test_Replace_SignedFormsBoundToThisDomain() public {
+        bytes32 id = _register();
+        _sell(id, 1);
+        address second = address(new WoCoTicketLedger(owner, sponsor, type(uint32).max));
+        (bytes32 swapStruct, bytes32 approvalStruct) = _replaceStructs(id);
+        _swapRefusedUnder(id, _typed("2", block.chainid, address(ledger), swapStruct));
+        _swapRefusedUnder(id, _typed("3", 42161, address(ledger), swapStruct));
+        _swapRefusedUnder(id, _typed("3", block.chainid, second, swapStruct));
+        _approvalRefusedUnder(id, _typed("2", block.chainid, address(ledger), approvalStruct));
+        _approvalRefusedUnder(id, _typed("3", 42161, address(ledger), approvalStruct));
+        _approvalRefusedUnder(id, _typed("3", block.chainid, second, approvalStruct));
+        _replaceApproved(id, 0, 5);
+        assertEq(ledger.slotOwner(id, 0), _replaced(0));
+    }
+
+    /// Slot 0's swap to `_replaced(0)` and a budget-5 approval for `delegate`,
+    /// hand-built, checked equal to the ledger's own under version 3.
+    function _replaceStructs(bytes32 id) internal view returns (bytes32 swapStruct, bytes32 approvalStruct) {
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+        bytes memory head = abi.encode(ledger.REPLACE_SLOT_TYPEHASH(), id, uint256(0), _burner(0), _replaced(0));
+        bytes memory tail = abi.encode(bytes32(0), uint256(0), uint256(0), block.timestamp, _deadline());
+        swapStruct = keccak256(bytes.concat(head, tail));
+        approvalStruct = keccak256(
+            abi.encode(ledger.REPLACE_APPROVAL_TYPEHASH(), id, delegate, a.budget, uint256(0), a.issuedAt, a.deadline)
+        );
+        assertEq(
+            _typed("3", block.chainid, address(ledger), swapStruct),
+            ledger.replaceSlotDigest(id, 0, _replaced(0), bytes32(0), block.timestamp, _deadline())
+        );
+        assertEq(
+            _typed("3", block.chainid, address(ledger), approvalStruct),
+            ledger.replaceApprovalDigest(id, delegate, a.budget, a.issuedAt, a.deadline)
+        );
+    }
+
+    function _swapRefusedUnder(bytes32 id, bytes32 digest) internal {
+        bytes memory sig = _sign(ORG_KEY, digest);
+        uint256 t = block.timestamp;
+        uint256 deadline = _deadline();
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        ledger.replaceWithSignature(id, 0, _replaced(0), bytes32(0), t, deadline, sig);
+    }
+
+    function _approvalRefusedUnder(bytes32 id, bytes32 digest) internal {
+        WoCoTicketLedger.Replacement[] memory items = _items(id, 0, _replaced(0), bytes32(0));
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+        bytes memory sig = _sign(ORG_KEY, digest);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, a, sig);
     }
 
     // ── the server's ABI: version 3's additions ───────────────────────────────

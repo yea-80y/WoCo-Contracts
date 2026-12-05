@@ -147,6 +147,11 @@ contract WoCoHoldingVectorsTest is Test {
             )
         );
         assertTrue(_typed(_domain("WoCoTicketLedger", "3"), handoverStruct) != RECEIPT_DIGEST);
+        // And the note is never a transfer, over the same slot, from and to.
+        assertTrue(
+            _typed(_domain("WoCoTicketLedger", "3"), handoverStruct)
+                != _typed(_domain("WoCoTicketLedger", "3"), transferStruct)
+        );
     }
 
     function _split(bytes memory sig) private pure returns (bytes32 r, bytes32 s, uint8 v) {

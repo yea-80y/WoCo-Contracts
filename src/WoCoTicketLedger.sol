@@ -39,7 +39,9 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  *     (`holdingRoot`, read through `getSlotHolding`), never zero;
  *   - every organiser action, seat moves and replacements included, has a
  *     direct form (the organiser's account or key sends it) beside the signed
- *     one, so an account can retire its key and keep every power;
+ *     one, so an account can retire its key and still act itself; the one
+ *     thing it then cannot do is name a delegate (`ReplaceApproval` is
+ *     signed only);
  *   - signed windows are at most 6 hours, for the chain clock it targets.
  *
  * ── The guarantee this contract makes ────────────────────────────────────────
@@ -72,7 +74,7 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * (`extendSalesEnd`) and its cancellation (`cancelEvent`). They belong to the
  * ORGANISER from registration: no button to take them, and nobody else holds
  * them on its behalf. Two addresses act for it:
- *   - `organiser`, its account (a Kernel smart account in production), which
+ *   - `organiser`, its account (a smart account in production), which
  *     may act directly and is the ONLY address that can move the key
  *     (`setOrganiserKey`);
  *   - `organiserKey`, a plain key the organiser derives from its current
@@ -131,7 +133,11 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * is off chain: a leak is met by moving the key at once, a seat picker must
  * not sell a seat an organiser-only move freed until the account confirms it,
  * and the last resort is cancellation (`cancelEvent` or `forceCancelEvent`)
- * with refunds.
+ * with refunds. Nor can a replacement the leaked key lands before the end be
+ * undone after it: from `eventEndTs` nothing moves an unheld bearer slot but
+ * its note, so the ticket stays on the key it was swapped to, under the leaf
+ * the swap set. A delegate whose key leaks can do the same within its
+ * ceiling, until it is retired (`retireDelegate`).
  *
  * ── Seats ────────────────────────────────────────────────────────────────────
  *
@@ -388,7 +394,8 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * signer's contract, and would be the first call out of this ledger. A
  * smart-account organiser acts through its key, or calls the direct paths
  * itself: every organiser action has one, so an account may retire its key
- * (`setOrganiserKey` to its own address) and keep every power.
+ * (`setOrganiserKey` to its own address) and still act itself. The one thing
+ * it then cannot do is name a delegate (`ReplaceApproval` is signed only).
  *
  * Slot indices are 0-based (matches v1 and V2).
  */
@@ -722,8 +729,11 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         bytes32 orderRef
     );
 
-    /// @notice A claimed slot changed hands. Emitted ONLY by the two transfer
-    ///         paths, `transferSlot` and `transferSlotWithSignature`, identically.
+    /// @notice A claimed slot changed hands. Emitted by the two transfer paths,
+    ///         `transferSlot` and `transferSlotWithSignature`, identically, and
+    ///         by the note (`handoverSlotWithSignature`), which emits
+    ///         `SlotHandedOver` straight after it. Never by a replacement
+    ///         (`SlotReplaced`).
     /// @dev Indexers MUST fold this over `SlotClaimed`: after a transfer the
     ///      current holder is no longer the address in the original claim log.
     ///      It is also the invalidation signal for anything holding a SNAPSHOT
@@ -1731,7 +1741,9 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *      `MAX_REPLACE_APPROVAL_TTL`, refused while its `issuedAt` is still
      *      ahead, dead on any organiser write (`termsNonces`) and once the
      *      delegate is retired (`retireDelegate`). `SlotReplaced.by` is the
-     *      organiser key, `delegate` the sender.
+     *      organiser key, `delegate` the sender. Signing a smaller budget does
+     *      not lower a larger one still alive: to lower or end a delegate's
+     *      budget, `revokeSignatures` first.
      */
     function replaceApproved(
         bytes32 eventId,
@@ -2221,8 +2233,9 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *         real cancellation arrives here; and an organiser whose account
      *         is lost can no longer cancel at all.
      *
-     *         This is buyer-protective and one-way: it can only stop minting
-     *         and open refunds, never move money toward the organiser. A
+     *         This is buyer-protective and one-way: it can only stop minting,
+     *         open refunds and, after the end, stop notes not yet landed;
+     *         never move money toward the organiser. A
      *         compromised dispute-authority key can grief (stop sales, force
      *         refunds to original payers); it cannot steal.
      */
