@@ -12,7 +12,7 @@ import {WoCoTicketLedger} from "../src/WoCoTicketLedger.sol";
  * cutoff it can only move later, while open and at most `MAX_SALES_EXTENSION`
  * ahead; cancellation), as its account or its organiser key, directly or by an
  * EIP-712 signature anyone submits; the key moved only by the account
- * (`setOrganiserKey`); seated events (a seat per ticket, never held twice,
+ * (version 3: `setAccountKey`, once for all its events); seated events (a seat per ticket, never held twice,
  * moved only on the organiser key's consent), and the one-way off switch
  * (`disableBearerMints`). Kept through version 3, with its changes: the signed
  * seat moves are `...WithSignature`, the mints take a receipt fingerprint, the
@@ -91,11 +91,6 @@ contract WoCoTicketLedgerV2Test is Test {
         s = new uint256[](2);
         s[0] = a;
         s[1] = b;
-    }
-
-    function _ids(bytes32 a) internal pure returns (bytes32[] memory ids) {
-        ids = new bytes32[](1);
-        ids[0] = a;
     }
 
     /// One replacement of `slot` to `to`, bound to what the chain shows now.
@@ -737,19 +732,23 @@ contract WoCoTicketLedgerV2Test is Test {
         ledger.cancelEventWithSignature(id, issued + 1, deadline, sig);
     }
 
-    // ── setOrganiserKey ───────────────────────────────────────────────────────
+    // ── setAccountKey (version 3: one key per organiser account) ──────────────
 
-    function test_SetOrganiserKey_RotatesAndRetiresTheOldKey() public {
+    function test_AccountKey_RotatesAndRetiresTheOldKey() public {
         bytes32 id = _register();
         uint256 issued = _issued();
         uint256 deadline = _deadline();
         bytes memory pending = _sign(ORG_KEY, ledger.setSupplyDigest(id, 6, issued, deadline));
 
         vm.expectEmit(true, true, true, true, address(ledger));
-        emit WoCoTicketLedger.OrganiserKeySet(id, orgKey, orgKey2);
+        emit WoCoTicketLedger.AccountKeySet(organiser, address(0), orgKey2);
         vm.prank(organiser);
-        ledger.setOrganiserKey(_ids(id), orgKey2);
+        ledger.setAccountKey(orgKey2);
         assertEq(ledger.getOrganiserKey(id), orgKey2);
+        (address key, uint64 epoch) = ledger.accountKey(organiser);
+        assertEq(key, orgKey2);
+        assertEq(epoch, 1);
+        assertEq(ledger.termsNonces(id), 1);
 
         // The old key's pending signature, a fresh one, and its direct call: all dead.
         vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
@@ -765,99 +764,138 @@ contract WoCoTicketLedgerV2Test is Test {
         ledger.setSupplyWithSignature(id, 6, issued, deadline, byNew);
     }
 
-    /// Only the organiser's ACCOUNT moves the key: not the key itself, not a
-    /// sponsor, not the owner.
-    function test_SetOrganiserKey_AccountOnly() public {
+    /// Only the organiser's ACCOUNT moves its events' key: the key itself, a
+    /// sponsor, the owner or a stranger setting an account key sets only
+    /// their OWN, and nothing of this organiser's moves or dies.
+    function test_AccountKey_OnlyTheAccountMovesItsEvents() public {
         bytes32 id = _register();
         address[4] memory notAccount = [orgKey, sponsor, owner, stranger];
         for (uint256 i; i < notAccount.length; ++i) {
             vm.prank(notAccount[i]);
-            vm.expectRevert(WoCoTicketLedger.NotOrganiser.selector);
-            ledger.setOrganiserKey(_ids(id), orgKey2);
+            ledger.setAccountKey(orgKey2);
         }
         assertEq(ledger.getOrganiserKey(id), orgKey);
+        assertEq(ledger.termsNonces(id), 0, "another account's move spent this event's nonce");
+        (address key, uint64 epoch) = ledger.accountKey(organiser);
+        assertEq(key, address(0));
+        assertEq(epoch, 0);
     }
 
-    function test_SetOrganiserKey_ManyEventsAllOrNothing() public {
+    /// One call moves EVERY event naming the account, and only those: an
+    /// event a stranger registered naming itself stays put, each moved
+    /// event's nonce moves once, and an event registered AFTER the move
+    /// naming the old key follows the account key anyway.
+    function test_AccountKey_EveryEventFollows() public {
         bytes32 a = _register();
         bytes32 b = _register();
         vm.prank(stranger);
         bytes32 notTheirs = ledger.registerEvent(stranger, orgKey, SUPPLY, MANIFEST, END_TS);
 
-        bytes32[] memory ids = new bytes32[](3);
-        ids[0] = a;
-        ids[1] = b;
-        ids[2] = notTheirs;
         vm.prank(organiser);
-        vm.expectRevert(WoCoTicketLedger.NotOrganiser.selector);
-        ledger.setOrganiserKey(ids, orgKey2);
-        assertEq(ledger.getOrganiserKey(a), orgKey, "a refused batch moved a key");
-
-        bytes32[] memory two = new bytes32[](2);
-        two[0] = a;
-        two[1] = b;
-        vm.prank(organiser);
-        ledger.setOrganiserKey(two, orgKey2);
+        ledger.setAccountKey(orgKey2);
         assertEq(ledger.getOrganiserKey(a), orgKey2);
         assertEq(ledger.getOrganiserKey(b), orgKey2);
         assertEq(ledger.termsNonces(a), 1);
         assertEq(ledger.termsNonces(b), 1);
+        assertEq(ledger.getOrganiserKey(notTheirs), orgKey, "another organiser's event moved");
+        assertEq(ledger.termsNonces(notTheirs), 0);
+
+        bytes32 late = _register(); // names orgKey, the old key
+        assertEq(ledger.getOrganiserKey(late), orgKey2);
+        assertEq(ledger.termsNonces(late), 1);
+        vm.prank(orgKey);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiser.selector);
+        ledger.setSupply(late, SUPPLY - 1);
     }
 
-    function test_SetOrganiserKey_Guards() public {
-        bytes32 id = _register();
+    /// A registration naming this organiser with someone else's key (open
+    /// registration) is controlled by that key only until the organiser sets
+    /// an account key; from then on the organiser's key holds it.
+    function test_AccountKey_TakesOverAKeyNamedByAnotherRegistrant() public {
+        vm.prank(stranger);
+        bytes32 junk = ledger.registerEvent(organiser, stranger, SUPPLY, MANIFEST, END_TS);
+        assertEq(ledger.getOrganiserKey(junk), stranger);
+        vm.prank(organiser);
+        ledger.setAccountKey(orgKey2);
+        assertEq(ledger.getOrganiserKey(junk), orgKey2);
+        vm.prank(stranger);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiser.selector);
+        ledger.setSupply(junk, SUPPLY - 1);
+    }
+
+    function test_AccountKey_Guards() public {
         vm.startPrank(organiser);
-        vm.expectRevert(WoCoTicketLedger.BatchEmpty.selector);
-        ledger.setOrganiserKey(new bytes32[](0), orgKey2);
         vm.expectRevert(WoCoTicketLedger.ZeroAddress.selector);
-        ledger.setOrganiserKey(_ids(id), address(0));
+        ledger.setAccountKey(address(0));
         vm.expectRevert(WoCoTicketLedger.TransferToLedger.selector);
-        ledger.setOrganiserKey(_ids(id), address(ledger));
-        vm.expectRevert(WoCoTicketLedger.EventNotFound.selector);
-        ledger.setOrganiserKey(_ids(keccak256("nope")), orgKey2);
+        ledger.setAccountKey(address(ledger));
         vm.stopPrank();
+        (address key, uint64 epoch) = ledger.accountKey(organiser);
+        assertEq(key, address(0));
+        assertEq(epoch, 0);
     }
 
-    /// An id already on the key is skipped, never a revert: the call rides
-    /// inside the passkey-removal operation, and a retried rotation or a
-    /// duplicate id must not fail it. Nothing moves and no nonce is spent.
-    function test_SetOrganiserKey_AlreadyCurrentIsANoOp() public {
+    /// Naming the current account key is a no-op, never a revert: the call
+    /// rides inside the passkey-removal operation, and a retried rotation
+    /// must not fail it. Nothing moves and no nonce is spent. The FIRST call
+    /// does move the epoch even when it names the key the registrations
+    /// named: before it, the account had no account key.
+    function test_AccountKey_RepeatIsANoOp() public {
         bytes32 id = _register();
+        vm.prank(organiser);
+        ledger.setAccountKey(orgKey);
+        assertEq(ledger.termsNonces(id), 1, "the first account key did not count");
+        assertEq(ledger.getOrganiserKey(id), orgKey);
+
         vm.recordLogs();
         vm.prank(organiser);
-        ledger.setOrganiserKey(_ids(id), orgKey);
+        ledger.setAccountKey(orgKey);
         assertEq(vm.getRecordedLogs().length, 0, "a no-op logged a key change");
-        assertEq(ledger.getOrganiserKey(id), orgKey);
-        assertEq(ledger.termsNonces(id), 0, "a no-op spent the terms nonce");
-
-        // An id listed twice: the first moves it, the second is skipped.
-        bytes32 other = _register();
-        bytes32[] memory twice = new bytes32[](3);
-        twice[0] = id;
-        twice[1] = id;
-        twice[2] = other;
-        vm.prank(organiser);
-        ledger.setOrganiserKey(twice, orgKey2);
-        assertEq(ledger.getOrganiserKey(id), orgKey2);
-        assertEq(ledger.getOrganiserKey(other), orgKey2, "the batch stopped at a skipped id");
-        assertEq(ledger.termsNonces(id), 1, "a duplicate spent the nonce twice");
-        assertEq(ledger.termsNonces(other), 1);
+        assertEq(ledger.termsNonces(id), 1, "a no-op spent the terms nonce");
+        (, uint64 epoch) = ledger.accountKey(organiser);
+        assertEq(epoch, 1);
     }
 
-    /// A rotation never fails on an old event: cancelled and past-cutoff ids move too.
-    function test_SetOrganiserKey_ClosedEventsMove() public {
+    /// A rotation never skips an old event: cancelled and past-cutoff events
+    /// follow the account key too.
+    function test_AccountKey_ClosedEventsFollow() public {
         bytes32 cancelled = _register();
         vm.prank(organiser);
         ledger.cancelEvent(cancelled);
         bytes32 lapsed = _register();
         vm.warp(END_TS);
-        bytes32[] memory ids = new bytes32[](2);
-        ids[0] = cancelled;
-        ids[1] = lapsed;
         vm.prank(organiser);
-        ledger.setOrganiserKey(ids, orgKey2);
+        ledger.setAccountKey(orgKey2);
         assertEq(ledger.getOrganiserKey(cancelled), orgKey2);
         assertEq(ledger.getOrganiserKey(lapsed), orgKey2);
+    }
+
+    /// A key move, and a move back, kill every signature made before, on every
+    /// event of the account: the nonce half (epoch) is what kills it on the
+    /// way back, since by then the key matches again.
+    function test_AccountKey_MoveBackRevivesNothingOnAnyEvent() public {
+        bytes32 a = _register();
+        bytes32 b = _register();
+        uint256 issued = _issued();
+        uint256 deadline = _deadline();
+        bytes memory onA = _sign(ORG_KEY, ledger.setSupplyDigest(a, 6, issued, deadline));
+        bytes memory onB = _sign(ORG_KEY, ledger.cancelEventDigest(b, issued, deadline));
+        vm.prank(organiser);
+        ledger.setAccountKey(orgKey2);
+        // The log names the key it moves away from.
+        vm.expectEmit(true, true, true, true, address(ledger));
+        emit WoCoTicketLedger.AccountKeySet(organiser, orgKey2, orgKey);
+        vm.prank(organiser);
+        ledger.setAccountKey(orgKey);
+        assertEq(ledger.getOrganiserKey(a), orgKey);
+        assertEq(ledger.termsNonces(a), 2);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        ledger.setSupplyWithSignature(a, 6, issued, deadline, onA);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        ledger.cancelEventWithSignature(b, issued, deadline, onB);
+        // A fresh one from the same key lands.
+        bytes memory fresh_ = _sign(ORG_KEY, ledger.setSupplyDigest(a, 6, issued, deadline));
+        ledger.setSupplyWithSignature(a, 6, issued, deadline, fresh_);
     }
 
     /// Sponsors hold no terms: removing one leaves every event's terms where
@@ -1495,8 +1533,8 @@ contract WoCoTicketLedgerV2Test is Test {
         uint256 deadline = _deadline();
         bytes memory sig = _bearerSig(ORG_KEY, id, s, 5, deadline);
         vm.startPrank(organiser);
-        ledger.setOrganiserKey(_ids(id), orgKey2);
-        ledger.setOrganiserKey(_ids(id), orgKey);
+        ledger.setAccountKey(orgKey2);
+        ledger.setAccountKey(orgKey);
         vm.stopPrank();
         assertEq(ledger.getOrganiserKey(id), orgKey);
         vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
@@ -1820,7 +1858,7 @@ contract WoCoTicketLedgerV2Test is Test {
         assertEq(bytes32(WoCoTicketLedger.extendSalesEnd.selector),   bytes32(bytes4(keccak256("extendSalesEnd(bytes32,uint64)"))));
         assertEq(bytes32(WoCoTicketLedger.extendSalesEndWithSignature.selector), bytes32(bytes4(keccak256("extendSalesEndWithSignature(bytes32,uint64,uint256,uint256,bytes)"))));
         assertEq(bytes32(WoCoTicketLedger.cancelEventWithSignature.selector), bytes32(bytes4(keccak256("cancelEventWithSignature(bytes32,uint256,uint256,bytes)"))));
-        assertEq(bytes32(WoCoTicketLedger.setOrganiserKey.selector),  bytes32(bytes4(keccak256("setOrganiserKey(bytes32[],address)"))));
+        assertEq(bytes32(WoCoTicketLedger.setAccountKey.selector),    bytes32(bytes4(keccak256("setAccountKey(address)"))));
         assertEq(bytes32(WoCoTicketLedger.reseatBearerWithSignature.selector), bytes32(bytes4(keccak256("reseatBearerWithSignature(bytes32,uint256,uint256,uint256,uint256,bytes)"))));
         assertEq(bytes32(WoCoTicketLedger.reseatWithSignature.selector), bytes32(bytes4(keccak256("reseatWithSignature(bytes32,uint256,uint256,uint256,uint256,bytes,bytes)"))));
         assertEq(bytes32(WoCoTicketLedger.setSupplyDigest.selector),  bytes32(bytes4(keccak256("setSupplyDigest(bytes32,uint64,uint256,uint256)"))));
@@ -1844,6 +1882,7 @@ contract WoCoTicketLedgerV2Test is Test {
         assertEq(WoCoTicketLedger.SalesEndExtended.selector,    keccak256("SalesEndExtended(bytes32,uint64,uint64)"));
         assertEq(WoCoTicketLedger.BearerMintsDisabled.selector, keccak256("BearerMintsDisabled(address)"));
         assertEq(WoCoTicketLedger.OrganiserKeySet.selector,     keccak256("OrganiserKeySet(bytes32,address,address)"));
+        assertEq(WoCoTicketLedger.AccountKeySet.selector,       keccak256("AccountKeySet(address,address,address)"));
         assertEq(WoCoTicketLedger.SignaturesRevoked.selector,   keccak256("SignaturesRevoked(bytes32,address)"));
         assertEq(WoCoTicketLedger.Seated.selector,              keccak256("Seated(bytes32)"));
         assertEq(WoCoTicketLedger.SeatAssigned.selector,        keccak256("SeatAssigned(bytes32,uint256,uint256)"));

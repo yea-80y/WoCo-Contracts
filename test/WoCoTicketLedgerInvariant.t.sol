@@ -32,7 +32,9 @@ import {WoCoTicketLedger} from "../src/WoCoTicketLedger.sol";
  * authority: its account or its current key, sending the call or signing it
  * for any submitter; never a stranger, a sponsor that is not the organiser, a
  * key it rotated away from, or a spent signature. The key moves only by the
- * organiser's account (`setOrganiserKey`). On a SEATED event no seat is ever
+ * organiser's account (version 3: `setAccountKey`, every event of the account
+ * at once, and its epoch is part of every one of their `termsNonces`). On a
+ * SEATED event no seat is ever
  * held by two tickets, the seat bitmap is exactly the seats tickets hold, and
  * a seat moves only on the organiser's consent (plus the holder's, through
  * `reseat`), sent or signed.
@@ -205,14 +207,18 @@ contract LedgerHandler is Test {
     // ── the organiser's authority ──────────────────────────────────────────────
 
     /// The organiser of every event whose organiser is not the handler.
-    address internal constant ORGANISER_B = address(0x0B0B);
+    address public constant ORGANISER_B = address(0x0B0B);
     /// Organiser keys the handler can sign with; events start on one and
     /// rotate among them (`rotateKey`).
     uint256[] internal orgKeys;
 
-    /// The organiser key each event must have: set at registration, moved
-    /// only by `rotateKey` when the organiser's `setOrganiserKey` lands.
+    /// The organiser key each event must have: its organiser's account key
+    /// once set, else the key its registration named. Moved only by
+    /// `_moveAccountKey`, for every event of that organiser at once.
     mapping(bytes32 => address) public expectedKey;
+    /// Each organiser account's account key and epoch, as the handler set them.
+    mapping(address => address) public accountKeyGhost;
+    mapping(address => uint64) public accountEpochGhost;
     /// A key the event's key rotated away from, kept to prove it lost its power.
     mapping(bytes32 => uint256) internal retiredKey;
     bytes32[] internal rotatedEvents;
@@ -222,6 +228,8 @@ contract LedgerHandler is Test {
     uint256 public keyRotations;
     uint256 public unauthorisedTermsAttempts;
     uint256 public retiredKeyAttempts;
+    uint256 public preMoveReplayAttempts;
+    uint256 public accountKeyRepeats;
     uint256 public termsReplayAttempts;
     uint256 public outsiderKeyMoveAttempts;
     /// Set if a terms write landed without the organiser's authority: a
@@ -317,7 +325,10 @@ contract LedgerHandler is Test {
             seenCancelled: false,
             registeredSupply: supply
         });
-        expectedKey[id] = key;
+        // An account key, once set, holds every event naming the account,
+        // whatever key the registration named.
+        address accountKey = accountKeyGhost[organiser];
+        expectedKey[id] = accountKey != address(0) ? accountKey : key;
         if (asSeated) {
             seated[id] = true;
             seatedIds.push(id);
@@ -1432,14 +1443,10 @@ contract LedgerHandler is Test {
         }
         if (!found) {
             id = _registerFresh(address(this));
-            bytes32[] memory ids = new bytes32[](1);
-            ids[0] = id;
+            address current = expectedKey[id];
             address next = vm.addr(orgKeys[2]);
-            ledger.setOrganiserKey(ids, next);
-            retiredKey[id] = keyOf[expectedKey[id]];
-            rotatedEvents.push(id);
-            expectedKey[id] = next;
-            keyRotations++;
+            if (next == current) next = vm.addr(orgKeys[0]);
+            if (!_moveAccountKey(address(this), next)) return;
         }
         uint64 supply = _nextSupply(id, supplySeed);
         uint256 issued = block.timestamp;
@@ -1500,8 +1507,46 @@ contract LedgerHandler is Test {
         } catch {}
     }
 
-    /// The organiser's account moves the key to another organiser key. The
-    /// key it leaves is kept, to prove it loses every power.
+    /// A signature the event's current key made BEFORE its account moved the
+    /// key away and back. The key matches again, so only the account's epoch
+    /// in `termsNonces` refuses it. Must always revert.
+    function replayAcrossKeyMove(uint256 keySeed, uint256 supplySeed, address submitter) external {
+        bytes32 id = _registerFresh(address(this));
+        address current = expectedKey[id];
+        uint64 supply = _nextSupply(id, supplySeed);
+        if (supply == 0) return;
+        uint256 issued = block.timestamp;
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _sign(keyOf[current], ledger.setSupplyDigest(id, supply, issued, deadline));
+        uint256 k = bound(keySeed, 0, orgKeys.length - 1);
+        address away = vm.addr(orgKeys[k]);
+        if (away == current) away = vm.addr(orgKeys[(k + 1) % orgKeys.length]);
+        if (!_moveAccountKey(address(this), away)) return;
+        if (!_moveAccountKey(address(this), current)) return;
+        preMoveReplayAttempts++;
+        vm.prank(submitter == address(0) ? address(0xCAFE) : submitter);
+        try ledger.setSupplyWithSignature(id, supply, issued, deadline, sig) {
+            unauthorisedTermsLanded = true;
+        } catch {}
+    }
+
+    /// A retried rotation: the organiser's account names the account key it
+    /// already has. Nothing may move and no epoch may be spent (the ghosts
+    /// treat it as a no-op, so the terms invariant catches either). Sets a
+    /// key first if the account has none, so the repeat always happens.
+    function repeatAccountKey(uint256 keySeed) external {
+        address current = accountKeyGhost[address(this)];
+        if (current == address(0)) {
+            current = vm.addr(orgKeys[bound(keySeed, 0, orgKeys.length - 1)]);
+            if (!_moveAccountKey(address(this), current)) return;
+        }
+        accountKeyRepeats++;
+        _moveAccountKey(address(this), current);
+    }
+
+    /// The organiser's account moves its account key to another organiser
+    /// key: every event it organises follows. The key each event leaves is
+    /// kept, to prove it loses every power.
     function rotateKey(uint256 eventIndex, uint256 keySeed) external {
         if (eventIds.length == 0) return;
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
@@ -1509,31 +1554,53 @@ contract LedgerHandler is Test {
         uint256 k = bound(keySeed, 0, orgKeys.length - 1);
         address next = vm.addr(orgKeys[k]);
         if (next == current) next = vm.addr(orgKeys[(k + 1) % orgKeys.length]);
-
-        bytes32[] memory ids = new bytes32[](1);
-        ids[0] = id;
-        vm.prank(stamped[id].organiser);
-        try ledger.setOrganiserKey(ids, next) {
-            retiredKey[id] = keyOf[current];
-            rotatedEvents.push(id);
-            expectedKey[id] = next;
-            keyRotations++;
-        } catch {}
+        _moveAccountKey(stamped[id].organiser, next);
     }
 
-    /// The key moved by anyone but the organiser's account: the key itself, a
-    /// stranger, the handler on an event it does not organise. Must revert.
+    /// `organiser` sets its account key to `next`; on success every event it
+    /// organises now expects `next`, and each one that had another key keeps
+    /// that key as retired. A repeat of the current account key moves nothing.
+    function _moveAccountKey(address organiser, address next) internal returns (bool moved) {
+        vm.prank(organiser);
+        try ledger.setAccountKey(next) {
+            moved = true;
+        } catch {
+            return false;
+        }
+        if (accountKeyGhost[organiser] == next) return true;
+        accountKeyGhost[organiser] = next;
+        accountEpochGhost[organiser]++;
+        keyRotations++;
+        uint256 n = eventIds.length;
+        for (uint256 i; i < n; ++i) {
+            bytes32 e = eventIds[i];
+            if (stamped[e].organiser != organiser) continue;
+            address was = expectedKey[e];
+            expectedKey[e] = next;
+            if (was == next) continue;
+            retiredKey[e] = keyOf[was];
+            (uint64 endTs, bool cancelled) = ledger.getEventStatus(e);
+            if (!cancelled && block.timestamp < endTs) rotatedEvents.push(e);
+        }
+    }
+
+    /// An account key set by anyone but the event's organiser account: the
+    /// key itself, a stranger, the handler for an event it does not
+    /// organise. It sets only the caller's OWN account key: this event's key
+    /// must not move.
     function rotateKeyUnauthorised(uint256 eventIndex, address caller) external {
         if (eventIds.length == 0) return;
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
-        if (caller == stamped[id].organiser) caller = expectedKey[id];
-        bytes32[] memory ids = new bytes32[](1);
-        ids[0] = id;
+        // Never an organiser the handler tracks: setting its own key would be
+        // a real, allowed move of its own events.
+        if (caller == stamped[id].organiser || caller == address(this) || caller == ORGANISER_B) {
+            caller = expectedKey[id];
+        }
+        if (caller == address(0)) caller = address(0xCAFE);
         outsiderKeyMoveAttempts++;
         vm.prank(caller);
-        try ledger.setOrganiserKey(ids, address(0xF00D)) {
-            keyMovedByOutsider = true;
-        } catch {}
+        try ledger.setAccountKey(address(0xF00D)) {} catch {}
+        if (ledger.getOrganiserKey(id) != expectedKey[id]) keyMovedByOutsider = true;
     }
 
     // ── seats ─────────────────────────────────────────────────────────────────
@@ -2016,6 +2083,9 @@ contract WoCoTicketLedgerInvariantTest is Test {
     WoCoTicketLedger internal ledger;
     LedgerHandler    internal handler;
 
+    /// `_termsNonces`'s storage slot (WoCoTicketLedgerTermsVectors pins it too).
+    uint256 internal constant TERMS_NONCES_SLOT = 13;
+
     address owner = address(0x1);
 
     function setUp() public {
@@ -2081,7 +2151,20 @@ contract WoCoTicketLedgerInvariantTest is Test {
             assertEq(endTs,       sEndTs,    "eventEndTs moved other than by extendSalesEnd");
             assertEq(ledger.getOrganiserKey(id), handler.expectedKey(id), "organiser key moved other than as allowed");
             assertEq(ledger.isSeated(id), handler.seated(id), "an event changed kind");
+            // The nonce an organiser signature commits to is exactly the event's
+            // own counter (storage slot 13, as the terms vectors pin it) plus
+            // every key move of its account, as the handler counted them.
+            uint256 own = uint256(vm.load(address(ledger), keccak256(abi.encode(id, TERMS_NONCES_SLOT))));
+            assertEq(ledger.termsNonces(id), own + handler.accountEpochGhost(sOrg), "termsNonces is not counter plus epoch");
         }
+        _checkAccountKey(address(handler));
+        _checkAccountKey(handler.ORGANISER_B());
+    }
+
+    function _checkAccountKey(address organiser) internal view {
+        (address key, uint64 epoch) = ledger.accountKey(organiser);
+        assertEq(key, handler.accountKeyGhost(organiser), "an account key moved other than by its account");
+        assertEq(epoch, handler.accountEpochGhost(organiser), "an account epoch moved other than by a real key move");
     }
 
     /// Seats: on a seated event every claimed slot holds exactly the seat the
@@ -2258,6 +2341,8 @@ contract WoCoTicketLedgerInvariantTest is Test {
         assertGt(handler.keyRotations(), 0, "campaign never rotated an organiser key");
         assertGt(handler.unauthorisedTermsAttempts(), 0, "campaign never tried terms without authority");
         assertGt(handler.retiredKeyAttempts(), 0, "campaign never tried a rotated-away key");
+        assertGt(handler.preMoveReplayAttempts(), 0, "campaign never replayed a signature across a key move and back");
+        assertGt(handler.accountKeyRepeats(), 0, "campaign never retried an account key it already had");
         assertGt(handler.termsReplayAttempts(), 0, "campaign never replayed a spent terms signature");
         assertGt(handler.outsiderKeyMoveAttempts(), 0, "campaign never tried to move a key from outside");
         assertGt(handler.seatMints(), 0, "campaign never minted seats");

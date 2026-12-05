@@ -156,11 +156,6 @@ contract WoCoTicketLedgerV3Test is Test {
         return block.timestamp + 1 hours;
     }
 
-    function _ids(bytes32 a) internal pure returns (bytes32[] memory ids) {
-        ids = new bytes32[](1);
-        ids[0] = a;
-    }
-
     /// The note `key` signs for slot `s` to `to`, over the slot as it stands.
     function _note(bytes32 id, uint256 s, address to, uint256 key) internal view returns (bytes memory) {
         return _sign(key, ledger.handoverSlotDigest(id, s, to));
@@ -993,7 +988,7 @@ contract WoCoTicketLedgerV3Test is Test {
     }
 
     /// The one-off signature commits to `termsNonces`: `revokeSignatures`, a
-    /// terms write and `setOrganiserKey` each kill it.
+    /// terms write and `setAccountKey` each kill it.
     function test_ReplaceWithSignature_DiesOnAnyOrganiserWrite() public {
         bytes32 id = _register();
         _sell(id, 3);
@@ -1014,7 +1009,7 @@ contract WoCoTicketLedgerV3Test is Test {
 
         sig = _replaceSig(id, 2, _replaced(2), bytes32(0));
         vm.prank(organiser);
-        ledger.setOrganiserKey(_ids(id), vm.addr(OTHER_KEY));
+        ledger.setAccountKey(vm.addr(OTHER_KEY));
         vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
         ledger.replaceWithSignature(id, 2, _replaced(2), 0, t, deadline, sig);
     }
@@ -1172,7 +1167,7 @@ contract WoCoTicketLedgerV3Test is Test {
     }
 
     /// A standing approval commits to `termsNonces`: `revokeSignatures`, a
-    /// terms write and `setOrganiserKey` each end it.
+    /// terms write and `setAccountKey` each end it.
     function test_ReplaceApproved_DiesOnAnyOrganiserWrite() public {
         bytes32 id = _register(100);
         _sell(id, 30);
@@ -1191,7 +1186,7 @@ contract WoCoTicketLedgerV3Test is Test {
 
         sig = _approvalSig(id, delegate, a);
         vm.prank(organiser);
-        ledger.setOrganiserKey(_ids(id), vm.addr(OTHER_KEY));
+        ledger.setAccountKey(vm.addr(OTHER_KEY));
         _approvedSigRefused(id, items, a, sig);
         assertEq(ledger.replacementsUsed(id, delegate), 0);
     }
@@ -1584,7 +1579,7 @@ contract WoCoTicketLedgerV3Test is Test {
     }
 
     /// An organiser that retires its key onto its own account
-    /// (`setOrganiserKey(ids, account)`) loses every signed form, since no
+    /// (`setAccountKey(account)`) loses every signed form, since no
     /// signature recovers to an account, and keeps every direct one. The old
     /// key can send none of them.
     function test_DirectForms_SurviveRetiringTheKeyOntoTheAccount() public {
@@ -1598,7 +1593,7 @@ contract WoCoTicketLedgerV3Test is Test {
         bytes memory approval = _approvalSig(id, delegate, a);
 
         vm.prank(organiser);
-        ledger.setOrganiserKey(_ids(id), organiser);
+        ledger.setAccountKey(organiser);
         assertEq(ledger.getOrganiserKey(id), organiser);
         // The holder's half binds `termsNonces` too, so it is signed after the
         // key move (one signed before it died with it).
@@ -1714,13 +1709,187 @@ contract WoCoTicketLedgerV3Test is Test {
         ledger.replaceApproved(id, items, a, sig);
     }
 
+    // ── the account key: every reader follows it ─────────────────────────────
+
+    uint256 constant NEW_KEY = 0x0E8;
+
+    /// After the account moves its key, every place that reads the event's key
+    /// reads the new one: the direct path, the signed path, and the `by` of
+    /// `SignaturesRevoked`, `SlotReplaced` (one-off swap and delegate) and
+    /// `EventCancelled`. The old key can do none of it.
+    function test_AccountKey_EveryKeyReaderFollows() public {
+        bytes32 id = _register();
+        _sell(id, 3);
+        address newKey = vm.addr(NEW_KEY);
+        vm.prank(organiser);
+        ledger.setAccountKey(newKey);
+        assertEq(ledger.getOrganiserKey(id), newKey);
+
+        vm.expectRevert(WoCoTicketLedger.NotOrganiser.selector);
+        vm.prank(orgKey);
+        ledger.setSupply(id, SUPPLY - 1);
+        vm.prank(newKey);
+        ledger.setSupply(id, SUPPLY - 1);
+
+        _signedRevokeBy(id, newKey);
+        _signedSwapBy(id, newKey);
+        _delegateSwapBy(id, newKey);
+
+        uint256 t = block.timestamp;
+        uint256 deadline = _deadline();
+        bytes memory old = _sign(ORG_KEY, ledger.cancelEventDigest(id, t, deadline));
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        ledger.cancelEventWithSignature(id, t, deadline, old);
+        bytes memory sig = _sign(NEW_KEY, ledger.cancelEventDigest(id, t, deadline));
+        vm.expectEmit(true, true, true, true, address(ledger));
+        emit WoCoTicketLedger.EventCancelled(id, newKey, false);
+        ledger.cancelEventWithSignature(id, t, deadline, sig);
+    }
+
+    function _signedRevokeBy(bytes32 id, address newKey) internal {
+        uint256 t = block.timestamp;
+        uint256 deadline = _deadline();
+        bytes memory old = _sign(ORG_KEY, ledger.revokeSignaturesDigest(id, t, deadline));
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        ledger.revokeSignaturesWithSignature(id, t, deadline, old);
+        bytes memory sig = _sign(NEW_KEY, ledger.revokeSignaturesDigest(id, t, deadline));
+        vm.expectEmit(true, true, true, true, address(ledger));
+        emit WoCoTicketLedger.SignaturesRevoked(id, newKey);
+        ledger.revokeSignaturesWithSignature(id, t, deadline, sig);
+    }
+
+    function _signedSwapBy(bytes32 id, address newKey) internal {
+        uint256 t = block.timestamp;
+        uint256 deadline = _deadline();
+        bytes32 digest = ledger.replaceSlotDigest(id, 0, _replaced(0), bytes32(0), t, deadline);
+        bytes memory old = _sign(ORG_KEY, digest);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        ledger.replaceWithSignature(id, 0, _replaced(0), bytes32(0), t, deadline, old);
+        bytes memory sig = _sign(NEW_KEY, digest);
+        vm.expectEmit(true, true, true, true, address(ledger));
+        emit WoCoTicketLedger.SlotReplaced(id, 0, _burner(0), _replaced(0), newKey, address(0), bytes32(0));
+        ledger.replaceWithSignature(id, 0, _replaced(0), bytes32(0), t, deadline, sig);
+    }
+
+    function _delegateSwapBy(bytes32 id, address newKey) internal {
+        WoCoTicketLedger.Replacement[] memory items = _items(id, 1, _replaced(1), bytes32(0));
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+        bytes32 digest = ledger.replaceApprovalDigest(id, delegate, a.budget, a.issuedAt, a.deadline);
+        bytes memory old = _sign(ORG_KEY, digest);
+        vm.expectRevert(WoCoTicketLedger.NotOrganiserKey.selector);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, a, old);
+        bytes memory sig = _sign(NEW_KEY, digest);
+        vm.expectEmit(true, true, true, true, address(ledger));
+        emit WoCoTicketLedger.SlotReplaced(id, 1, _burner(1), _replaced(1), newKey, delegate, bytes32(0));
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, a, sig);
+    }
+
+    /// Every signed type the organiser key makes, signed BEFORE a key move,
+    /// is dead after the move AND after a move back to the same key: on the
+    /// way back the key matches again, so only the epoch in `termsNonces`
+    /// keeps them dead (audit 1153 L-1 across accounts).
+    function test_AccountKey_EverySignedTypeDiesOnAMoveAndAMoveBack() public {
+        bytes32 id = _registerSeated();
+        _sellSeated(id, 3); // card tickets in seats 0..2
+        _directSeat(id, _buyer(3), 3); // a direct ticket in seat 3
+        PreMove memory p = _preMoveSignatures(id);
+        vm.startPrank(organiser);
+        ledger.setAccountKey(vm.addr(NEW_KEY));
+        ledger.setAccountKey(orgKey);
+        vm.stopPrank();
+        assertEq(ledger.getOrganiserKey(id), orgKey);
+        _allPreMoveRefused(id, p);
+    }
+
+    struct PreMove {
+        uint256 t;
+        uint256 deadline;
+        bytes supply;
+        bytes extend;
+        bytes cancel;
+        bytes revoke;
+        bytes reseatBearer;
+        bytes reseatOrg;
+        bytes reseatHolder;
+        bytes swap;
+        bytes approval;
+    }
+
+    function _preMoveSignatures(bytes32 id) internal view returns (PreMove memory p) {
+        p.t = block.timestamp;
+        p.deadline = _deadline();
+        p.supply = _sign(ORG_KEY, ledger.setSupplyDigest(id, SUPPLY - 1, p.t, p.deadline));
+        p.extend = _sign(ORG_KEY, ledger.extendSalesEndDigest(id, END_TS + 1 days, p.t, p.deadline));
+        p.cancel = _sign(ORG_KEY, ledger.cancelEventDigest(id, p.t, p.deadline));
+        p.revoke = _sign(ORG_KEY, ledger.revokeSignaturesDigest(id, p.t, p.deadline));
+        p.reseatBearer = _sign(ORG_KEY, ledger.reseatBearerDigest(id, 0, 7, p.t, p.deadline));
+        p.reseatOrg = _sign(ORG_KEY, ledger.reseatDigest(id, 3, 8, p.t, p.deadline));
+        p.reseatHolder = _sign(BUYER + 3, ledger.reseatDigest(id, 3, 8, p.t, p.deadline));
+        p.swap = _sign(ORG_KEY, ledger.replaceSlotDigest(id, 1, _replaced(1), bytes32(0), p.t, p.deadline));
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+        p.approval = _sign(ORG_KEY, ledger.replaceApprovalDigest(id, delegate, a.budget, a.issuedAt, a.deadline));
+    }
+
+    function _allPreMoveRefused(bytes32 id, PreMove memory p) internal {
+        bytes4 dead = WoCoTicketLedger.NotOrganiserKey.selector;
+        vm.expectRevert(dead);
+        ledger.setSupplyWithSignature(id, SUPPLY - 1, p.t, p.deadline, p.supply);
+        vm.expectRevert(dead);
+        ledger.extendSalesEndWithSignature(id, END_TS + 1 days, p.t, p.deadline, p.extend);
+        vm.expectRevert(dead);
+        ledger.cancelEventWithSignature(id, p.t, p.deadline, p.cancel);
+        vm.expectRevert(dead);
+        ledger.revokeSignaturesWithSignature(id, p.t, p.deadline, p.revoke);
+        vm.expectRevert(dead);
+        ledger.reseatBearerWithSignature(id, 0, 7, p.t, p.deadline, p.reseatBearer);
+        vm.expectRevert(dead);
+        ledger.reseatWithSignature(id, 3, 8, p.t, p.deadline, p.reseatOrg, p.reseatHolder);
+        vm.expectRevert(dead);
+        ledger.replaceWithSignature(id, 1, _replaced(1), bytes32(0), p.t, p.deadline, p.swap);
+        WoCoTicketLedger.Replacement[] memory items = _items(id, 2, _replaced(2), bytes32(0));
+        WoCoTicketLedger.ReplaceApprovalTerms memory a = _approval(5);
+        vm.expectRevert(dead);
+        vm.prank(delegate);
+        ledger.replaceApproved(id, items, a, p.approval);
+        // Nothing moved.
+        assertEq(ledger.seatOf(id, 0), 0);
+        assertEq(ledger.seatOf(id, 3), 3);
+        assertEq(ledger.slotOwner(id, 1), _burner(1));
+        (, bool cancelled) = ledger.getEventStatus(id);
+        assertFalse(cancelled);
+    }
+
+    /// One account's key move touches no other account's events or nonces.
+    function test_AccountKey_OtherAccountsUntouched() public {
+        bytes32 mine = _register();
+        address other = address(0x0FFE);
+        vm.prank(sponsor);
+        bytes32 theirs = ledger.registerEvent(other, orgKey, SUPPLY, MANIFEST, END_TS);
+        vm.prank(organiser);
+        ledger.setAccountKey(vm.addr(NEW_KEY));
+        assertEq(ledger.getOrganiserKey(mine), vm.addr(NEW_KEY));
+        assertEq(ledger.getOrganiserKey(theirs), orgKey);
+        assertEq(ledger.termsNonces(theirs), 0);
+        // Its old key still signs for the other account's event.
+        uint256 t = block.timestamp;
+        uint256 deadline = _deadline();
+        bytes memory sig = _sign(ORG_KEY, ledger.setSupplyDigest(theirs, SUPPLY - 1, t, deadline));
+        ledger.setSupplyWithSignature(theirs, SUPPLY - 1, t, deadline, sig);
+    }
+
     // ── the server's ABI: version 3's additions ───────────────────────────────
 
     /// Written out, as the version 1 and 2 pins are, so a signature drift has
-    /// to be made in two places. `setOrganiserKey` keeps its selector: the
-    /// Safe allowlist and the sponsorship policy pin it.
+    /// to be made in two places. `setAccountKey` replaces version 2's
+    /// `setOrganiserKey(bytes32[],address)` (0x92c9fb44, gone): the Safe
+    /// allowlist and the sponsorship policy pin the new selector, and
+    /// `termsNonces` keeps its selector as a view.
     function test_ServerAbi_Version3Selectors() public view {
-        assertEq(bytes32(WoCoTicketLedger.setOrganiserKey.selector), bytes32(bytes4(0x92c9fb44)));
+        assertEq(bytes32(WoCoTicketLedger.setAccountKey.selector), bytes32(bytes4(0xad7d8c21)));
+        assertEq(bytes32(WoCoTicketLedger.accountKey.selector), bytes32(bytes4(0xf5b46825)));
+        assertEq(bytes32(WoCoTicketLedger.termsNonces.selector), bytes32(bytes4(0x3678006e)));
         _pin(WoCoTicketLedger.claimFor.selector, "claimFor(bytes32,address,bytes32,bytes32)");
         _pin(WoCoTicketLedger.batchClaimFor.selector, "batchClaimFor(bytes32,address[],bytes32,bytes32)");
         _pin(WoCoTicketLedger.replace.selector, "replace(bytes32,(uint256,address,uint256,address,bytes32)[])");

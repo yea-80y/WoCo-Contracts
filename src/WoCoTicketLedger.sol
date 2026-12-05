@@ -42,6 +42,9 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  *     one, so an account can retire its key and still act itself; the one
  *     thing it then cannot do is name a delegate (`ReplaceApproval` is
  *     signed only);
+ *   - one organiser key per ACCOUNT (`setAccountKey`) replaces version 2's
+ *     per-event `setOrganiserKey`, and `termsNonces` is a view that adds the
+ *     account's key epoch to the event's own counter;
  *   - signed windows are at most 6 hours, for the chain clock it targets.
  *
  * ── The guarantee this contract makes ────────────────────────────────────────
@@ -76,13 +79,13 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * them on its behalf. Two addresses act for it:
  *   - `organiser`, its account (a smart account in production), which
  *     may act directly and is the ONLY address that can move the key
- *     (`setOrganiserKey`);
+ *     (`setAccountKey`, once for all its events);
  *   - `organiserKey`, a plain key the organiser derives from its current
  *     account secret, which may act directly or, as in production, SIGN each
  *     action (`setSupplyWithSignature`, `extendSalesEndWithSignature`,
  *     `cancelEventWithSignature`) for anyone to submit and pay for. The
  *     platform relays and can change nothing on its own. A signed action
- *     names every field, commits to `termsNonces[eventId]` and names its own
+ *     names every field, commits to `termsNonces(eventId)` and names its own
  *     window, `issuedAt` to `deadline`, at most `MAX_TERMS_SIGNATURE_TTL`
  *     long: usable only inside it, and never later (audit 1152 L-2).
  *
@@ -91,15 +94,20 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * which changes nothing else and is the organiser's way to cancel what it has
  * signed but not yet seen land (audit 1153 L-1).
  *
- * The key is per EVENT, not per organiser: registration is permissionless, so
- * a per-organiser record set at registration would let anyone name the key of
- * an organiser that has not registered yet. A key on a junk registration
- * controls only that registration.
+ * Where the key lives: a registration names a key for its event, and it signs
+ * until the organiser account sets its own ACCOUNT KEY (`setAccountKey`), which
+ * from then on is the key of every event naming that account, registered
+ * before or after (version 3). Only the account writes its account key, never
+ * a registration: registration is permissionless, so a per-organiser key set
+ * at registration would let anyone name the key of an organiser that has not
+ * registered yet. A key on a junk registration controls only that
+ * registration, and only until the named account sets an account key.
  *
  * Rotation: when a passkey is removed the account's secret changes, and the
- * account moves the key (`setOrganiserKey`) in the same operation that moves
- * its key ring, so the removed device's key loses the events at once. An
- * account that is lost leaves its events' terms as they are: sales run to the
+ * account moves its account key (`setAccountKey`) in the same operation that
+ * moves its key ring, so the removed device's key loses every event at once,
+ * with no list of events to find or carry (version 2 moved the key event by
+ * event, which needed one). An account that is lost leaves its events' terms as they are: sales run to the
  * cutoff, and the dispute authority can still stop them and open refunds.
  * There is deliberately no owner lever to move an organiser's key: that would
  * be the platform control this design removes.
@@ -369,8 +377,14 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * consented; filter on `registrant` (the authenticated `msg.sender`), or
  * require a signature at a higher layer, as the platform does before it
  * registers (it checks the organiser holds the key). The consequence inside
- * this contract is contained: the named organiser and key control only the
- * event that named them, and cancelling it is buyer-protective and one-way.
+ * this contract is contained: the named key controls only the event that
+ * named it, and only until the named organiser sets an account key
+ * (`setAccountKey`). From then the organiser's own key holds that event, as
+ * it holds every event naming the organiser, so a junk event naming an
+ * account follows that account's key, which harms the account in nothing.
+ * The named organiser itself may act on it directly from registration, as on
+ * any event naming it. Cancelling such an event is buyer-protective and
+ * one-way.
  *
  * `registrantNonce` is keyed by the registering address (`msg.sender`), not
  * by `organiser` — it is the eventId derivation counter. Renamed from V1/V2's
@@ -394,7 +408,7 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * signer's contract, and would be the first call out of this ledger. A
  * smart-account organiser acts through its key, or calls the direct paths
  * itself: every organiser action has one, so an account may retire its key
- * (`setOrganiserKey` to its own address) and still act itself. The one thing
+ * (`setAccountKey` to its own address) and still act itself. The one thing
  * it then cannot do is name a delegate (`ReplaceApproval` is signed only).
  *
  * Slot indices are 0-based (matches v1 and V2).
@@ -425,9 +439,10 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         // ---- slot 2 ----
         bytes32 manifestRef;
         // ---- slot 3 ----
-        /// The key that signs the event's terms for the organiser (see
-        /// "Terms"). Set at registration, moved only by `organiser`
-        /// (`setOrganiserKey`).
+        /// The key the registration named (see "Terms"). Never written after
+        /// registration; it signs for the event until `organiser` sets an
+        /// account key (`setAccountKey`), which then replaces it (`_keyOf`),
+        /// or never, when the organiser already has one.
         address organiserKey;
     }
 
@@ -482,18 +497,18 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     /// WoCoPayments once it ships; any future sponsor contract after that.
     mapping(address => bool) public authorisedSponsors;
 
-    /// Per-event counter consumed by every ORGANISER write to the event's terms
-    /// or its organiser key, on either path, direct or signed: `setSupply`,
-    /// `extendSalesEnd`, `cancelEvent`, `setOrganiserKey` and `revokeSignatures`.
-    /// Every organiser-signed action, terms AND seat moves, commits to its
-    /// current value, so a signature is dead once used (a seat move by its
-    /// slot's `transferNonces`) and dead once any other organiser write lands
-    /// first: a new key, even one moved back to an earlier
-    /// key, finds no earlier signature alive (audit 1153 L-1). Seat moves do not
-    /// consume it, so several can be signed at once. `forceCancelEvent` leaves
-    /// it: once cancelled, every terms and seat path refuses anyway (audit 1152
-    /// I-2).
-    mapping(bytes32 => uint256) public termsNonces;
+    /// The per-event half of `termsNonces`: consumed by every ORGANISER write
+    /// to the event's terms, on either path, direct or signed: `setSupply`,
+    /// `extendSalesEnd`, `cancelEvent` and `revokeSignatures`. The other half
+    /// is the organiser's account-key epoch (`setAccountKey`). Every
+    /// organiser-signed action, terms AND seat moves, commits to `termsNonces`,
+    /// so a signature is dead once used (a seat move by its slot's
+    /// `transferNonces`) and dead once any other organiser write or key move
+    /// lands first: a new key, even one moved back to an earlier key, finds no
+    /// earlier signature alive (audit 1153 L-1). Seat moves do not consume it,
+    /// so several can be signed at once. `forceCancelEvent` leaves it: once
+    /// cancelled, every terms and seat path refuses anyway (audit 1152 I-2).
+    mapping(bytes32 => uint256) private _termsNonces;
 
     /// One-way: once true, `batchClaimBearer`, `batchClaimSeatsBearer`, every
     /// replacement and `reseatBearer` revert for good. Set by
@@ -585,6 +600,15 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     /// (`retireDelegate`).
     mapping(address => bool) public retiredDelegates;
 
+    /// An organiser ACCOUNT's own key, and how many times it has moved it.
+    /// Written only by the account itself (`setAccountKey`), never at
+    /// registration, so nobody can name another account's key.
+    struct AccountKey {
+        address key;
+        uint64  epoch;
+    }
+    mapping(address => AccountKey) private _accountKeys;
+
     /// EIP-712 type a holder signs to move a slot (domain: "WoCoTicketLedger",
     /// version "3", this chain, this contract). `from` and `nonce` are read from
     /// storage at submission, never supplied by the submitter.
@@ -593,7 +617,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     );
 
     /// EIP-712 types the organiser key signs (same domain). `nonce` is
-    /// `termsNonces[eventId]`, read from storage at submission. `issuedAt` and
+    /// `termsNonces(eventId)`, read from storage at submission. `issuedAt` and
     /// `deadline` are the window the signer names (see `MAX_TERMS_SIGNATURE_TTL`).
     bytes32 public constant SET_SUPPLY_TYPEHASH = keccak256(
         "SetSupply(bytes32 eventId,uint64 supply,uint256 nonce,uint256 issuedAt,uint256 deadline)"
@@ -610,7 +634,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
 
     /// EIP-712 types of a seat move. `holder` and `nonce` are the slot's current
     /// owner and `transferNonces[eventId][slot]`, `termsNonce` is
-    /// `termsNonces[eventId]`, and `seatNonce` is `seatNonces[eventId][toSeat]`,
+    /// `termsNonces(eventId)`, and `seatNonce` is `seatNonces[eventId][toSeat]`,
     /// all read from storage at submission: a consent dies when the slot moves
     /// by any path, when the organiser writes anything (terms, key,
     /// `revokeSignatures`), and when its target seat changes hands; moves on
@@ -696,9 +720,9 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     ///         chain clock only delays a signature (`SignatureNotYetValid`
     ///         until chain time reaches it), and every minute backdated comes
     ///         off the window's usable span. Version 2 allowed 48 hours for
-    ///         Arbitrum, whose clock may sit ~24h off; on the OP Stack chain
-    ///         version 3 targets, chain time is at most 30 minutes ahead of its
-    ///         L1, so 6 hours is a generous backstop. The app names a far
+    ///         Arbitrum, whose clock may sit ~24h off; on Base, which version 3
+    ///         targets, chain time is at most 30 minutes ahead of its L1, so 6
+    ///         hours is a generous backstop. The app names a far
     ///         shorter window. Re-read this before deploying to another chain.
     uint256 public constant MAX_TERMS_SIGNATURE_TTL = 6 hours;
 
@@ -710,7 +734,8 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
 
     /// @dev `registrant` is the address that registered (`msg.sender`). It
     ///      holds no power over the event; the organiser key does
-    ///      (`OrganiserKeySet`). Unchanged from version 1, so the server's
+    ///      (`getOrganiserKey`: the organiser's `AccountKeySet` once it has
+    ///      one, else this event's `OrganiserKeySet`). Unchanged from version 1, so the server's
     ///      registration walk reads both versions.
     event Registered(
         bytes32 indexed eventId,
@@ -781,11 +806,18 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     ///      edition, not the seat.
     event SlotReseated(bytes32 indexed eventId, uint256 indexed slot, uint256 fromSeat, uint256 toSeat);
 
-    /// @notice The key that signs the event's terms changed. `previous` is
-    ///         address(0) at registration.
-    /// @dev Indexers fold this from registration on for the current key;
-    ///      `getOrganiserKey` reads it.
+    /// @notice The key a registration named, emitted at registration only
+    ///         (`previous` is always address(0)). It signs for the event until
+    ///         its organiser sets an account key (`AccountKeySet`), or never,
+    ///         when the organiser already has one.
     event OrganiserKeySet(bytes32 indexed eventId, address indexed previous, address indexed key);
+
+    /// @notice `account` moved its organiser key: it is now the key of EVERY
+    ///         event naming the account as organiser, registered before or after.
+    /// @dev An event's current key is its organiser's latest `AccountKeySet`
+    ///      if there is one, else its registration's `OrganiserKeySet`;
+    ///      `getOrganiserKey` reads it.
+    event AccountKeySet(address indexed account, address indexed previous, address indexed key);
 
     /// @notice The organiser voided every signed action and seat move it had
     ///         not yet seen land (`revokeSignatures`). `by` is the caller on the
@@ -941,12 +973,14 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      * @notice Register a new general-admission event. `registerSeatedEvent`
      *         registers a seated one.
      * @param organiser    The event's owner of record: the account that may
-     *                     act on its terms directly and move `organiserKey`
-     *                     (`setOrganiserKey`). NOT the caller: in production
+     *                     act on its terms directly and set the key of all its
+     *                     events (`setAccountKey`). NOT the caller: in production
      *                     the caller is the platform's sponsor wallet
      *                     registering on the organiser's behalf.
      * @param organiserKey The key that signs the event's terms for the
-     *                     organiser (see "Terms"). Non-zero, never this
+     *                     organiser (see "Terms") until the organiser sets an
+     *                     account key, which then replaces it on this event
+     *                     too, even one registered after the move. Non-zero, never this
      *                     contract. The platform checks off chain that the
      *                     organiser holds it before registering; here it is an
      *                     assertion, like `organiser`.
@@ -959,13 +993,16 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *                     reverts `SalesClosed` at or after this. Only ever
      *                     moves later (`extendSalesEnd`, while it has not
      *                     passed) — see the monotonicity note above.
-     *                     It is CHAIN time (audit 961 M-2). Version 3 targets an
-     *                     OP Stack chain (Base). There each L2 block's time is
-     *                     its parent's plus the block time, never below its L1
+     *                     It is CHAIN time (audit 961 M-2). Version 3 targets
+     *                     Base, whose own stack keeps the OP Stack's rule (Base
+     *                     derivation spec): each L2 block's time is its
+     *                     parent's plus the block time, never below its L1
      *                     origin block's time, and past origin + 1800 s only
      *                     empty blocks are valid (the max sequencer drift, a
-     *                     constant since the Fjord upgrade; OP Stack derivation
-     *                     spec). So chain time runs at most 30 minutes ahead of
+     *                     constant since the Fjord upgrade). Blocks are 200 ms
+     *                     with whole-second timestamps, so several share one
+     *                     second; nothing here compares blocks. So chain time
+     *                     runs at most 30 minutes ahead of
      *                     L1, and behind real time only while the chain itself
      *                     is behind: this cutoff can arrive up to 30 minutes
      *                     early, or late while the chain lags. (Version 2's
@@ -1356,7 +1393,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         if (supply == 0 || supply < ev.nextSlot) revert InsufficientSupply();
         if (supply > ev.registeredSupply)     revert SupplyAboveRegistered();
 
-        unchecked { ++termsNonces[eventId]; }
+        unchecked { ++_termsNonces[eventId]; }
         uint64 previous = ev.totalSupply;
         ev.totalSupply = supply;
         emit SupplySet(eventId, previous, supply);
@@ -1401,53 +1438,65 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         if (eventEndTs <= ev.eventEndTs)      revert InvalidEventEnd();
         if (eventEndTs > block.timestamp + MAX_SALES_EXTENSION) revert SalesEndTooFar();
 
-        unchecked { ++termsNonces[eventId]; }
+        unchecked { ++_termsNonces[eventId]; }
         uint64 previous = ev.eventEndTs;
         ev.eventEndTs = eventEndTs;
         emit SalesEndExtended(eventId, previous, eventEndTs);
     }
 
     /**
-     * @notice Point the organiser key of the caller's events at `key`. The
-     *         ORGANISER'S ACCOUNT only (`organiser`), for every id: the key
-     *         itself cannot move the key. All or nothing.
-     * @dev The rotation at a passkey removal: the account adds this call to
-     *      the same operation that moves its key ring, so the old key and the
-     *      new one swap with nothing in between. Consumes each event's
-     *      `termsNonces`, so every signature the old key made, terms or seat
-     *      move, is dead, and stays dead if the key ever comes back. Not
-     *      refused once cancelled or past the cutoff, nor for an id already on
-     *      `key` (skipped, no nonce spent): a rotation must not fail on one
-     *      old or retried event. A wrong id (unknown, or another organiser's)
-     *      still reverts the batch. No size cap: the organiser pays for its
-     *      own list.
+     * @notice Set the caller's ACCOUNT KEY: from now on the organiser key of
+     *         EVERY event naming the caller as organiser, registered before
+     *         this call or after it. Only an account sets its own; the key
+     *         itself cannot move the key.
+     * @dev The rotation at a passkey removal: the account adds this one call
+     *      to the same operation that moves its key ring, so the old key and
+     *      the new one swap with nothing in between, on every event at once,
+     *      with nothing to find or list. Bumps the account's epoch, which is
+     *      part of every one of its events' `termsNonces`, so every signature
+     *      the old key made, terms, seat move, replacement or approval, is
+     *      dead, and stays dead if
+     *      the key ever comes back. A call naming the current account key is
+     *      a no-op (no epoch spent), never a revert: this call rides inside
+     *      the passkey-removal operation (audit 960 I-3's rule for an
+     *      emergency lever). Once set, an account key is never cleared, so an
+     *      account never falls back to the keys its registrations named.
      */
-    function setOrganiserKey(bytes32[] calldata eventIds, address key) external {
-        uint256 n = eventIds.length;
-        if (n == 0)                 revert BatchEmpty();
+    function setAccountKey(address key) external {
         if (key == address(0))      revert ZeroAddress();
         if (key == address(this))   revert TransferToLedger();
+        AccountKey storage a = _accountKeys[msg.sender];
+        address previous = a.key;
+        if (previous == key) return;
+        a.key = key;
+        unchecked { ++a.epoch; }
+        emit AccountKeySet(msg.sender, previous, key);
+    }
 
-        for (uint256 i; i < n;) {
-            bytes32 eventId = eventIds[i];
-            Event storage ev = _events[eventId];
-            if (!ev.exists)               revert EventNotFound();
-            if (msg.sender != ev.organiser) revert NotOrganiser();
-            address previous = ev.organiserKey;
-            // Already on this key (a retried rotation, an id listed twice):
-            // nothing moves, no nonce is spent. Never a revert: this call
-            // rides inside the passkey-removal operation (audit 960 I-3's
-            // rule for an emergency lever).
-            if (previous == key) {
-                unchecked { ++i; }
-                continue;
-            }
+    /// @notice `account`'s account key (zero if it never set one) and how many
+    ///         times it has moved it.
+    function accountKey(address account) external view returns (address key, uint64 epoch) {
+        AccountKey storage a = _accountKeys[account];
+        return (a.key, a.epoch);
+    }
 
-            unchecked { ++termsNonces[eventId]; }
-            ev.organiserKey = key;
-            emit OrganiserKeySet(eventId, previous, key);
-            unchecked { ++i; }
-        }
+    /// @notice What an organiser signature for `eventId` commits to: the
+    ///         event's own counter (each terms write, `revokeSignatures`) plus
+    ///         its organiser's account-key epoch (each `setAccountKey`). Both
+    ///         only rise, so a value once passed never returns. The guarantee
+    ///         is for a signature made at the value current when it was
+    ///         signed, as the app always does: one signed for a value ahead
+    ///         stands until the chain reaches it, by whichever writes.
+    function termsNonces(bytes32 eventId) public view returns (uint256) {
+        // safe: two counters each bumped by one per paid transaction
+        unchecked { return _termsNonces[eventId] + _accountKeys[_events[eventId].organiser].epoch; }
+    }
+
+    /// @dev An event's organiser key: its organiser's account key once set,
+    ///      else the key its registration named.
+    function _keyOf(Event storage ev) private view returns (address key) {
+        key = _accountKeys[ev.organiser].key;
+        if (key == address(0)) key = ev.organiserKey;
     }
 
     /**
@@ -1478,13 +1527,13 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         _checkWindow(issuedAt, deadline);
         Event storage ev =
             _signedTerms(eventId, revokeSignaturesDigest(eventId, issuedAt, deadline), signature);
-        _revoke(eventId, ev.organiserKey);
+        _revoke(eventId, _keyOf(ev));
     }
 
     /// @dev `by` is who revoked: the caller on the direct path, the organiser
     ///      key on the signed one (never the submitter).
     function _revoke(bytes32 eventId, address by) private {
-        unchecked { ++termsNonces[eventId]; }
+        unchecked { ++_termsNonces[eventId]; }
         emit SignaturesRevoked(eventId, by);
     }
 
@@ -1493,7 +1542,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     function _directTerms(bytes32 eventId) private view returns (Event storage ev) {
         ev = _events[eventId];
         if (!ev.exists) revert EventNotFound();
-        if (msg.sender != ev.organiser && msg.sender != ev.organiserKey) revert NotOrganiser();
+        if (msg.sender != ev.organiser && msg.sender != _keyOf(ev)) revert NotOrganiser();
     }
 
     /// @dev The signed terms path: the signature must recover to the event's
@@ -1505,7 +1554,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     {
         ev = _events[eventId];
         if (!ev.exists) revert EventNotFound();
-        if (ECDSA.recoverCalldata(digest, signature) != ev.organiserKey) revert NotOrganiserKey();
+        if (ECDSA.recoverCalldata(digest, signature) != _keyOf(ev)) revert NotOrganiserKey();
     }
 
     /// @dev Every signed terms action, seat move and one-off replacement:
@@ -1725,7 +1774,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         Event storage ev =
             _signedTerms(eventId, replaceSlotDigest(eventId, slot, to, leaf, issuedAt, deadline), signature);
         _openForReplace(ev);
-        _replaceOne(eventId, slot, _slots[eventId][slot].owner, to, leaf, ev.organiserKey, address(0));
+        _replaceOne(eventId, slot, _slots[eventId][slot].owner, to, leaf, _keyOf(ev), address(0));
     }
 
     /**
@@ -1764,7 +1813,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         if (ceiling == 0) ceiling = 1;
         if (used > approval.budget || used > ceiling) revert ReplacementBudgetExceeded();
         replacementsUsed[eventId][msg.sender] = used;
-        _replaceList(ev, eventId, items, ev.organiserKey, msg.sender);
+        _replaceList(ev, eventId, items, _keyOf(ev), msg.sender);
     }
 
     /// @notice End `delegate`'s replacement approvals on every event, for good.
@@ -2210,14 +2259,14 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     ) external {
         _checkWindow(issuedAt, deadline);
         Event storage ev = _signedTerms(eventId, cancelEventDigest(eventId, issuedAt, deadline), signature);
-        _cancel(ev, eventId, ev.organiserKey);
+        _cancel(ev, eventId, _keyOf(ev));
     }
 
     /// @dev `by` is who cancelled: the caller on the direct path, the
     ///      organiser key on the signed one (never the submitter).
     function _cancel(Event storage ev, bytes32 eventId, address by) private {
         if (ev.cancelled) revert AlreadyCancelled();
-        unchecked { ++termsNonces[eventId]; }
+        unchecked { ++_termsNonces[eventId]; }
         ev.cancelled = true;
         emit EventCancelled(eventId, by, false);
     }
@@ -2343,11 +2392,13 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     }
 
     /// @notice The key that signs the event's terms and seat moves for the
-    ///         organiser (`OrganiserKeySet`).
+    ///         organiser: its organiser's account key once set
+    ///         (`AccountKeySet`), else the key its registration named
+    ///         (`OrganiserKeySet`).
     function getOrganiserKey(bytes32 eventId) external view returns (address) {
         Event storage ev = _events[eventId];
         if (!ev.exists) revert EventNotFound();
-        return ev.organiserKey;
+        return _keyOf(ev);
     }
 
     /// @notice Whether the event was registered seated (`registerSeatedEvent`).
@@ -2380,7 +2431,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         returns (bytes32)
     {
         return _hashTypedDataV4(
-            keccak256(abi.encode(SET_SUPPLY_TYPEHASH, eventId, supply, termsNonces[eventId], issuedAt, deadline))
+            keccak256(abi.encode(SET_SUPPLY_TYPEHASH, eventId, supply, termsNonces(eventId), issuedAt, deadline))
         );
     }
 
@@ -2392,7 +2443,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     {
         return _hashTypedDataV4(
             keccak256(
-                abi.encode(EXTEND_SALES_END_TYPEHASH, eventId, eventEndTs, termsNonces[eventId], issuedAt, deadline)
+                abi.encode(EXTEND_SALES_END_TYPEHASH, eventId, eventEndTs, termsNonces(eventId), issuedAt, deadline)
             )
         );
     }
@@ -2400,7 +2451,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     /// @notice What the organiser key signs for `cancelEventWithSignature`.
     function cancelEventDigest(bytes32 eventId, uint256 issuedAt, uint256 deadline) public view returns (bytes32) {
         return _hashTypedDataV4(
-            keccak256(abi.encode(CANCEL_EVENT_TYPEHASH, eventId, termsNonces[eventId], issuedAt, deadline))
+            keccak256(abi.encode(CANCEL_EVENT_TYPEHASH, eventId, termsNonces(eventId), issuedAt, deadline))
         );
     }
 
@@ -2411,7 +2462,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         returns (bytes32)
     {
         return _hashTypedDataV4(
-            keccak256(abi.encode(REVOKE_SIGNATURES_TYPEHASH, eventId, termsNonces[eventId], issuedAt, deadline))
+            keccak256(abi.encode(REVOKE_SIGNATURES_TYPEHASH, eventId, termsNonces(eventId), issuedAt, deadline))
         );
     }
 
@@ -2456,7 +2507,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
                     toSeat,
                     _slots[eventId][slot].owner,
                     transferNonces[eventId][slot],
-                    termsNonces[eventId],
+                    termsNonces(eventId),
                     seatNonces[eventId][toSeat],
                     issuedAt,
                     deadline
@@ -2499,7 +2550,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         // `abi.encode`s concatenated are exactly the one encoding of all ten
         // (pinned against viem in WoCoTicketLedgerTermsVectors.t.sol).
         bytes memory head = abi.encode(REPLACE_SLOT_TYPEHASH, eventId, slot, _slots[eventId][slot].owner, to);
-        bytes memory tail = abi.encode(leaf, slotEpochs[eventId][slot], termsNonces[eventId], issuedAt, deadline);
+        bytes memory tail = abi.encode(leaf, slotEpochs[eventId][slot], termsNonces(eventId), issuedAt, deadline);
         return _hashTypedDataV4(keccak256(bytes.concat(head, tail)));
     }
 
@@ -2519,7 +2570,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
                     eventId,
                     delegate,
                     budget,
-                    termsNonces[eventId],
+                    termsNonces(eventId),
                     issuedAt,
                     deadline
                 )
