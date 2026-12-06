@@ -145,9 +145,10 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * its own (direct) tickets into them. A direct ticket moves seat only with its
  * holder's signature, so those are beyond the new key (audit 1290 I-2: the
  * `held` a `reseat` writes decides nothing on a direct slot, since every
- * reader of `held` first requires `bearer`). A seat it empties is also free for sale until
+ * check of `held` first requires `bearer`). A seat it empties is also free for sale until
  * the new key restores the ticket. Accepted, not engineered out: a lever over
- * `held` tickets is the power `held` exists to remove, and every remedy left
+ * tickets a holder keeps the key to is the power the holder's signature
+ * withholds, and every remedy left
  * is off chain: a leak is met by moving the key at once, a seat picker must
  * not sell a seat an organiser-only move freed until the account confirms it,
  * and the last resort is cancellation (`cancelEvent` or `forceCancelEvent`)
@@ -793,10 +794,13 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     ///           reaches `eventEndTs`.
     ///         - Blocks not yet derived from L1 (the unsafe head) can be
     ///           reorged away. Treat a `setAccountKey`, `replace` or cancel
-    ///           as final only at the L1-safe head, and do not leave them to
-    ///           the last hours before `eventEndTs`: after the end, a lost
-    ///           replacement or cancel cannot be redone, and the earlier
-    ///           key's note is valid again.
+    ///           as settled only once its block is at the chain's `safe` head
+    ///           (derived from data on L1); only `finalized` survives an L1
+    ///           reorg. Do not leave them to the last hours before
+    ///           `eventEndTs`: after the end, a lost replacement cannot be
+    ///           redone, and the earlier key's note is valid again; a lost
+    ///           cancel only the dispute authority can redo
+    ///           (`forceCancelEvent`).
     ///         - A chain-id change rebuilds the EIP-712 domain, so nothing
     ///           replays across a fork; every note signed before it stops
     ///           matching, and on an ended event those tickets stay locked.
@@ -1581,8 +1585,8 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *      current account key is a no-op (no epoch spent), never a revert:
      *      this call rides inside the passkey-removal operation (audit 960
      *      I-3's rule for an emergency lever), which must be atomic, so a
-     *      refusal here undoes the key-ring move with it. The one revert
-     *      that remains is `KeyAlreadyUsed` (audit 1290 L-2), and it undoes
+     *      refusal here undoes the key-ring move with it. For a real key, the
+     *      one revert that remains is `KeyAlreadyUsed` (audit 1290 L-2), and it undoes
      *      the move in the same way: a client must derive each new key from
      *      fresh entropy, never from anything an earlier key came from, and
      *      must simulate the operation before sending it. Once set, an account
