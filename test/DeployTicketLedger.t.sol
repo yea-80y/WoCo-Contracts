@@ -213,6 +213,19 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         s.run();
     }
 
+    /// The gas key sits in a file for the deploy; it must never be the key that
+    /// signs for the Safe. The Safe here lists every address, the deployer
+    /// included, so only this check trips.
+    function test_Production_RefusesTheDeployerAsOwnerSigner() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        vm.etch(SAFE_L2_141, address(new ListsEverySigner()).code);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setOwnerSigner(vm.addr(SCRIPT_DEPLOYER_PK));
+        vm.expectRevert(bytes("INITIAL_OWNER_SIGNER must not be the deployer"));
+        s.run();
+    }
+
     function test_Production_AcceptsARealSafeOwner() public {
         vm.chainId(OTHER_PROD_CHAIN);
         _etchSafe(owner);
@@ -264,6 +277,14 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         assertFalse(p.reviewed(OTHER_PROD_CHAIN));
     }
 
+    /// The stand-in chain is the tests' alone: the script itself treats no
+    /// chain as one.
+    function test_StandInChain_OffOutsideTests() public {
+        V3ChainsProbe p = new V3ChainsProbe();
+        assertFalse(p.standIn(OTHER_PROD_CHAIN));
+        assertFalse(p.standIn(10));
+    }
+
     string constant NOT_ON_ARBITRUM =
         "ledger v3's time rules are written for Base: it deploys on Base (8453) or a testnet only";
 
@@ -302,16 +323,27 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         s.run();
     }
 
-    /// Until the owner's Base Safe exists and its address is pinned in review,
-    /// no Base deploy runs, whatever genuine Safe is offered. (When it is
-    /// pinned, this test gives way to the Arbitrum One pair's twins.)
-    function test_Base_RefusesWhileTheBaseSafeIsUnpinned() public {
+    /// Any genuine Safe that lists our signer is still not ours: on Base only
+    /// the pinned owner Safe is.
+    function test_Base_RefusesAnyOtherGenuineSafe() public {
         vm.chainId(8453);
         _etchSafe(owner);
         TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
         s.setConfirmBase(true);
-        vm.expectRevert(bytes("WOCO_OWNER_SAFE_BASE is not set: pin the Base owner Safe in review before a Base deploy"));
+        vm.expectRevert(bytes("INITIAL_OWNER is not the WoCo owner Safe"));
         s.run();
+    }
+
+    /// The deploy this file exists for: Base, confirmed, the pinned owner Safe,
+    /// the real records (which must name the Arbitrum One Safe, and do).
+    function test_Base_AcceptsTheWoCoOwnerSafe() public {
+        vm.chainId(8453);
+        _etchSafe(WOCO_SAFE);
+        TestableDeployTicketLedger s = _script(WOCO_SAFE, sponsor, 1_000);
+        s.setConfirmBase(true);
+        WoCoTicketLedger ledger = s.run();
+        assertEq(ledger.owner(), WOCO_SAFE);
+        assertEq(ledger.disputeAuthority(), WOCO_SAFE);
     }
 
     // ── The replacement delegate: chosen before the deploy ───────────────────
@@ -475,6 +507,64 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         s.run();
     }
 
+    /// A deploy that is asked to writes the chain's record, naming what it
+    /// deployed. (A script dry run writes none: `forge test` is never one, so
+    /// that was checked on a local chain.)
+    function test_Records_ADeployWritesTheChainsRecord() public {
+        string memory dir = "cache/deploy-records-written/ledger";
+        string memory path = string.concat(dir, "/31337-ledger3.json");
+        vm.createDir(dir, true);
+        if (vm.exists(path)) vm.removeFile(path);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setRecords(dir, true);
+        WoCoTicketLedger ledger = s.run();
+        string memory json = vm.readFile(path);
+        vm.removeFile(path);
+        assertEq(vm.parseJsonAddress(json, ".address"), address(ledger));
+        assertEq(vm.parseJsonAddress(json, ".owner"), owner);
+        assertEq(vm.parseJsonAddress(json, ".initialSponsor"), sponsor);
+        assertEq(vm.parseJsonBytes32(json, ".runtimeCodeHash"), address(ledger).codehash);
+    }
+
+    /// Off testnets the records must be WoCo's: a directory that names nothing
+    /// (here, only a local-chain record, which never counts) would otherwise
+    /// pass every address for want of anything to compare against.
+    function test_Production_RefusesRecordsThatDoNotNameTheOwnerSafe() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setRecords("test/fixtures/deploy-records-local", false);
+        vm.expectRevert(
+            bytes(
+                "test/fixtures/deploy-records-local does not name the WoCo owner Safe: these are not WoCo's deployment records, run from the repository root"
+            )
+        );
+        s.run();
+    }
+
+    /// The same records pass on a testnet, where a rehearsal may run anywhere.
+    function test_Testnets_NeedNoOwnerSafeInTheRecords() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setRecords("test/fixtures/deploy-records-local", false);
+        assertEq(s.run().owner(), owner);
+    }
+
+    /// A symlink is refused, never skipped: skipping it would leave the record
+    /// it stands for out of the check.
+    function test_Records_ASymlinkIsRefused() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setRecords("test/fixtures/deploy-records-symlink", false);
+        vm.expectRevert(
+            bytes(
+                string.concat(
+                    vm.projectRoot(),
+                    "/test/fixtures/deploy-records-symlink/42161-ledger.json is a symlink: a deployment record must be a file in the records directory"
+                )
+            )
+        );
+        s.run();
+    }
+
     address constant SAFE_SIGNER = address(uint160(0x5165));
     address constant DELEGATE = address(uint160(0xDE1E6A7E));
     address constant STANDBY = address(uint160(0x57A9DB1E));
@@ -540,11 +630,27 @@ contract TestableDeployTicketLedger is DeployWoCoTicketLedger {
         return recordsDir;
     }
 
-    /// Base is unpinned until the owner's Safe exists there, so the Safe checks
-    /// are exercised on a stand-in production chain (the test file's
-    /// OTHER_PROD_CHAIN). Arbitrum One and every other chain stay refused.
+    /// The production checks are exercised one at a time on a stand-in chain
+    /// (the test file's OTHER_PROD_CHAIN), where no pinned Safe refuses the
+    /// test's own Safe first. Arbitrum One and every other chain stay refused.
     function _isV3ProductionChain(uint256 id) internal pure override returns (bool) {
         return id == 8453 || id == 999_999;
+    }
+
+    function _isStandInProductionChain(uint256 id) internal pure override returns (bool) {
+        return id == 999_999;
+    }
+}
+
+/// A Safe singleton that lists every address as an owner, so a check after the
+/// owner-list check can be tripped with any signer.
+contract ListsEverySigner {
+    function getThreshold() external pure returns (uint256) {
+        return 1;
+    }
+
+    function isOwner(address) external pure returns (bool) {
+        return true;
     }
 }
 
@@ -552,5 +658,9 @@ contract TestableDeployTicketLedger is DeployWoCoTicketLedger {
 contract V3ChainsProbe is DeployWoCoTicketLedger {
     function reviewed(uint256 id) external pure returns (bool) {
         return _isV3ProductionChain(id);
+    }
+
+    function standIn(uint256 id) external pure returns (bool) {
+        return _isStandInProductionChain(id);
     }
 }

@@ -13,13 +13,13 @@ import {WoCoDeployGuards} from "./WoCoDeployGuards.sol";
  * settings belong to WoCoPayments when it ships.
  *
  * Usage:
- *   Base Sepolia / Arbitrum Sepolia (staging):
+ *   Base Sepolia (staging; rehearse here rather than on Arbitrum Sepolia, whose
+ *   clock is not the one version 3's time rules are argued for):
  *     forge script script/DeployTicketLedger.s.sol \
  *       --rpc-url base_sepolia --broadcast --verify
  *
  *   Base (production — explicit confirmation required: run() refuses 8453
- *   unless CONFIRM_BASE_DEPLOY=true, and until WOCO_OWNER_SAFE_BASE names the
- *   owner's Base Safe):
+ *   unless CONFIRM_BASE_DEPLOY=true, and any owner but WOCO_OWNER_SAFE_BASE):
  *     CONFIRM_BASE_DEPLOY=true forge script script/DeployTicketLedger.s.sol \
  *       --rpc-url base --broadcast --verify
  *
@@ -29,15 +29,16 @@ import {WoCoDeployGuards} from "./WoCoDeployGuards.sol";
  *   the contract's clock notes. Versions 1 and 2 stay deployed on Arbitrum.
  *   Each chain's confirmation counts for that chain only (audit 1155 I-6).
  *
- * Dry-run (no broadcast). WRITE_DEPLOYMENT_RECORD=false is required: the
- * record is written in the simulation, so a dry run without it leaves a
- * record naming an address nothing was deployed to, and every later run is
- * refused. If that happens, move the record OUT of deployments/ (renaming it
- * inside keeps it refused). Never pass --sender or --private-key, and never
- * read a prediction from a run without --rpc-url: forge then starts that
- * sender at nonce 1. Use a keyed RPC: a lagging node reads a stale nonce
- * (refused, re-run).
- *     WRITE_DEPLOYMENT_RECORD=false forge script script/DeployTicketLedger.s.sol --rpc-url base
+ * Dry-run (no --broadcast): never writes the deployment record, so it can be
+ * repeated. Never pass --sender or --private-key, and never read a prediction
+ * from a run without --rpc-url: forge then starts that sender at nonce 1. Use
+ * a keyed RPC: a lagging node reads a stale nonce (refused, re-run).
+ *     CONFIRM_BASE_DEPLOY=true forge script script/DeployTicketLedger.s.sol --rpc-url base
+ *
+ * A --broadcast run writes the record in its own simulation, before the
+ * transaction is sent. If the transaction then never lands, the record names
+ * an address nothing was deployed to and every later run is refused: move
+ * that record OUT of deployments/ (renaming it inside keeps it refused).
  *
  * Required env (none defaulted — each is a decision that cannot be undone
  * cheaply, and a console warning is not a safeguard because forge script
@@ -60,7 +61,8 @@ import {WoCoDeployGuards} from "./WoCoDeployGuards.sol";
  *                          Base it must be exactly WoCo's owner Safe there.
  *   INITIAL_OWNER_SIGNER — off testnets only: one signer of that Safe (for WoCo,
  *                          the owner's own account). The script refuses a Safe
- *                          that does not list it, so "a Safe" is "our Safe".
+ *                          that does not list it, so "a Safe" is "our Safe",
+ *                          and refuses it as the sponsor or the deployer.
  *   INITIAL_SPONSOR      — the sponsor wallet that will mint (the server's
  *                          WOCO_SPONSOR_PRIVATE_KEY address). A wrong sponsor is
  *                          a contract the server cannot mint through,
@@ -160,6 +162,8 @@ contract DeployWoCoTicketLedger is WoCoDeployGuards {
             require(c.ownerSigner != c.sponsor, "INITIAL_OWNER_SIGNER must not be the sponsor");
             // An EIP-7702 deployer has code, so the checks above do not rule it out (audit 960 I-4).
             require(c.owner != deployer, "INITIAL_OWNER must not be the deployer");
+            // The gas key sits in a file for the deploy; the Safe's signer must never be that key.
+            require(c.ownerSigner != deployer, "INITIAL_OWNER_SIGNER must not be the deployer");
             // The gas-only deployer key must never double as the hot sponsor (audit 961 L-3).
             require(c.sponsor != deployer, "INITIAL_SPONSOR must not be the deployer");
         }
@@ -226,7 +230,9 @@ contract DeployWoCoTicketLedger is WoCoDeployGuards {
 
         console.log("WoCoTicketLedger deployed to:", address(ledger));
 
-        if (c.writeDeploymentRecord) {
+        // A dry run deploys nothing, so it records nothing: a record written
+        // there would name an address no contract is at.
+        if (c.writeDeploymentRecord && !vm.isContext(VmSafe.ForgeContext.ScriptDryRun)) {
             _writeDeployment(recordPath, address(ledger), deployer, c);
         }
     }

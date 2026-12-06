@@ -19,10 +19,16 @@ abstract contract WoCoDeployGuards is Script {
     ///      this line, in review, which is the point.
     address internal constant WOCO_OWNER_SAFE_ARBITRUM_ONE = 0xD26abFb5fBd37eFBD876e87cB169286eF0f14BA2;
 
-    /// @dev WoCo's owner Safe on Base. Zero until the owner has created it
-    ///      (2026-12-06: no Safe of ours on Base yet), so every Base deploy
-    ///      refuses until this line names it, in review.
-    address internal constant WOCO_OWNER_SAFE_BASE = address(0);
+    /// @dev WoCo's owner Safe on Base. The same address as on Arbitrum One: the
+    ///      owner created it on 2026-12-06 from that Safe's own setup (Safe{Wallet}
+    ///      "add another network"), and a Safe's address is its setup's. Read on
+    ///      Base that day: SafeProxy 1.4.1 code, SafeL2 1.4.1 singleton, one
+    ///      owner, threshold 1. Owners and threshold are each chain's own: a
+    ///      change on one chain's Safe does not reach the other's.
+    address internal constant WOCO_OWNER_SAFE_BASE = 0xD26abFb5fBd37eFBD876e87cB169286eF0f14BA2;
+
+    string internal constant NOT_A_DEPLOY_CHAIN =
+        "not a chain these scripts deploy to: Arbitrum One (42161), Base (8453) or a testnet";
 
     /// @dev Chains where the production checks are skipped: local and public
     ///      testnets, where a rehearsal may use an EOA owner. Every other chain,
@@ -31,11 +37,12 @@ abstract contract WoCoDeployGuards is Script {
         return id == 31337 || id == 421614 || id == 84532 || id == 11155111 || id == 11155420;
     }
 
-    /// @dev On a chain WoCo runs in production, the deploy needs that chain's own
-    ///      confirmation (an Arbitrum confirmation never counts on Base) and the
-    ///      Safe must be the one pinned for it. A deploy there is never one by
-    ///      accident, and no check below can tell OUR Safe from a genuine Safe
-    ///      that happens to list our signer.
+    /// @dev Off testnets, the deploy needs that chain's own confirmation (an
+    ///      Arbitrum confirmation never counts on Base) and the Safe must be the
+    ///      one pinned for it. A deploy there is never one by accident, and no
+    ///      check below can tell OUR Safe from a genuine Safe that happens to
+    ///      list our signer. A chain with no pinned Safe is refused: deploying
+    ///      to one is a code change that pins its Safe first.
     function _requirePinnedProductionSafe(address safe, bool confirmArbitrumOne, bool confirmBase, string memory role)
         internal
         view
@@ -45,12 +52,18 @@ abstract contract WoCoDeployGuards is Script {
             require(safe == WOCO_OWNER_SAFE_ARBITRUM_ONE, string.concat(role, " is not the WoCo owner Safe"));
         } else if (block.chainid == 8453) {
             require(confirmBase, "Set CONFIRM_BASE_DEPLOY=true to deploy on Base");
-            require(
-                WOCO_OWNER_SAFE_BASE != address(0),
-                "WOCO_OWNER_SAFE_BASE is not set: pin the Base owner Safe in review before a Base deploy"
-            );
             require(safe == WOCO_OWNER_SAFE_BASE, string.concat(role, " is not the WoCo owner Safe"));
+        } else {
+            require(_isStandInProductionChain(block.chainid), NOT_A_DEPLOY_CHAIN);
         }
+    }
+
+    /// @dev Always false. `virtual` ONLY so the deploy tests can run every
+    ///      production check on a made-up chain id with a Safe of their own,
+    ///      which the pins above would otherwise refuse before the check under
+    ///      test is reached. Never overridden outside test/.
+    function _isStandInProductionChain(uint256) internal pure virtual returns (bool) {
+        return false;
     }
 
     /// @dev `safe` is a genuine Safe on this chain that lists `signer`: the
@@ -136,8 +149,21 @@ abstract contract WoCoDeployGuards is Script {
     }
 
     /// @dev Several addresses against one read of the records; `whats[i]` names `addrs[i]`.
+    ///      Off testnets the records must name the Arbitrum One owner Safe, which
+    ///      WoCo's live records do: run from another directory, or with the
+    ///      records missing, the check would otherwise pass for want of anything
+    ///      to compare against.
     function _requireUnrecorded(address[] memory addrs, string[] memory whats) internal view {
         bytes[] memory records = _readRecords();
+        if (!_isTestnet(block.chainid)) {
+            require(
+                _mentions(records, WOCO_OWNER_SAFE_ARBITRUM_ONE),
+                string.concat(
+                    _recordsDir(),
+                    " does not name the WoCo owner Safe: these are not WoCo's deployment records, run from the repository root"
+                )
+            );
+        }
         for (uint256 i; i < addrs.length; ++i) {
             require(
                 !_mentions(records, addrs[i]),
@@ -154,12 +180,18 @@ abstract contract WoCoDeployGuards is Script {
         return _mentions(_readRecords(), a);
     }
 
-    /// @dev Every file in the records directory, lowercased.
+    /// @dev Every file in the records directory, lowercased. A symlink is
+    ///      refused rather than skipped: skipping it would leave whatever record
+    ///      it stands for out of the check.
     function _readRecords() private view returns (bytes[] memory records) {
         VmSafe.DirEntry[] memory entries = vm.readDir(_recordsDir());
         records = new bytes[](entries.length);
         for (uint256 i; i < entries.length; ++i) {
-            if (entries[i].isDir || entries[i].isSymlink || _isLocalChainRecord(entries[i].path)) continue;
+            require(
+                !entries[i].isSymlink,
+                string.concat(entries[i].path, " is a symlink: a deployment record must be a file in the records directory")
+            );
+            if (entries[i].isDir || _isLocalChainRecord(entries[i].path)) continue;
             records[i] = _lower(bytes(vm.readFile(entries[i].path)));
         }
     }

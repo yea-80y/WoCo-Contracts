@@ -22,6 +22,8 @@ optimizer_runs = 200
 fs_permissions = [
     { access = "read-write", path = "deployments/" },
     { access = "read", path = "test/fixtures/" },
+    # The deploy tests write a record here and remove it (cache/ is gitignored).
+    { access = "read-write", path = "cache/deploy-records-written/" },
     # BuildConfig.t.sol asserts via-IR stays off (ENSDNSUtils' assembly relies on it).
     { access = "read", path = "foundry.toml" },
 ]
@@ -37,8 +39,12 @@ mainnet = "https://eth.llamarpc.com"
 sepolia = "https://rpc.sepolia.org"
 
 [etherscan]
-base_sepolia = { key = "${BASESCAN_API_KEY}", url = "https://api-sepolia.basescan.org/api" }
-base = { key = "${BASESCAN_API_KEY}", url = "https://api.basescan.org/api" }
+# Base on Etherscan's V2 API, one key for every chain: the V1 Basescan URLs answer "deprecated V1
+# endpoint" (2026-12-06). V2 answered a keyless Base request "Free API access is not supported for
+# this chain", so a free key may not verify there; Sourcify and Blockscout need no key
+# (`--verifier sourcify`, or `--verifier blockscout --verifier-url https://base.blockscout.com/api/`).
+base_sepolia = { key = "${ETHERSCAN_API_KEY}", url = "https://api.etherscan.io/v2/api?chainid=84532" }
+base = { key = "${ETHERSCAN_API_KEY}", url = "https://api.etherscan.io/v2/api?chainid=8453" }
 optimism = { key = "${OPSCAN_API_KEY}", url = "https://api-optimistic.etherscan.io/api" }
 op_sepolia = { key = "${OPSCAN_API_KEY}", url = "https://api-sepolia-optimistic.etherscan.io/api" }
 arb_sepolia = { key = "${ARBISCAN_API_KEY}", url = "https://api-sepolia.arbiscan.io/api" }

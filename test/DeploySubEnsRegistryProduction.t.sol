@@ -139,6 +139,33 @@ contract DeploySubEnsRegistryProductionTest is ScriptEnvFixture {
         s.run();
     }
 
+    /// The gas key sits in a file for the deploy; it never signs for the Safe.
+    /// This Safe lists every address, so only this check trips.
+    function test_Production_RefusesTheDeployerAsAdminSigner() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(admin);
+        vm.etch(SAFE_L2_141, address(new AnySignerSafe()).code);
+        ProductionSubEns s = _script(admin);
+        s.setAdminSigner(vm.addr(SCRIPT_DEPLOYER_PK));
+        vm.expectRevert(bytes("REGISTRY_ADMIN_SIGNER must not be the deployer"));
+        s.run();
+    }
+
+    /// Off testnets the records must be WoCo's own (they name the Arbitrum One
+    /// Safe): a directory naming nothing would pass every address.
+    function test_Production_RefusesRecordsThatDoNotNameTheOwnerSafe() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(admin);
+        ProductionSubEns s = _script(admin);
+        s.setRecords("test/fixtures/deploy-records-local", false);
+        vm.expectRevert(
+            bytes(
+                "test/fixtures/deploy-records-local does not name the WoCo owner Safe: these are not WoCo's deployment records, run from the repository root"
+            )
+        );
+        s.run();
+    }
+
     // ── Base and Arbitrum One: pinned, each behind its own confirmation ──────
 
     function test_Base_RefusesWithoutTheConfirmation() public {
@@ -158,13 +185,33 @@ contract DeploySubEnsRegistryProductionTest is ScriptEnvFixture {
         s.run();
     }
 
-    /// Gives way to accept / refuse-another-Safe twins once the Base Safe is pinned.
-    function test_Base_RefusesWhileTheBaseSafeIsUnpinned() public {
+    function test_Base_RefusesAnyOtherGenuineSafe() public {
         vm.chainId(8453);
         _etchSafe(admin);
         ProductionSubEns s = _script(admin);
         s.setConfirmations(false, true);
-        vm.expectRevert(bytes("WOCO_OWNER_SAFE_BASE is not set: pin the Base owner Safe in review before a Base deploy"));
+        vm.expectRevert(bytes("REGISTRY_ADMIN is not the WoCo owner Safe"));
+        s.run();
+    }
+
+    function test_Base_AcceptsTheWoCoOwnerSafe() public {
+        vm.chainId(8453);
+        _etchSafe(WOCO_SAFE);
+        ProductionSubEns s = _script(WOCO_SAFE);
+        s.setConfirmations(false, true);
+        (address registry, address registrar) = s.run();
+        assertEq(L2Registry(registry).owner(), WOCO_SAFE);
+        assertEq(WoCoRegistrar(registrar).owner(), WOCO_SAFE);
+    }
+
+    /// A chain with no pinned Safe is not one these scripts deploy to, whatever
+    /// genuine Safe and confirmations are offered.
+    function test_UnpinnedChain_Refused() public {
+        vm.chainId(10);
+        _etchSafe(admin);
+        ProductionSubEns s = _script(admin);
+        s.setConfirmations(true, true);
+        vm.expectRevert(bytes("not a chain these scripts deploy to: Arbitrum One (42161), Base (8453) or a testnet"));
         s.run();
     }
 
@@ -231,6 +278,25 @@ contract DeploySubEnsRegistryProductionTest is ScriptEnvFixture {
         s.run();
     }
 
+    /// A deploy that is asked to writes the chain's record, naming what it
+    /// deployed. (A script dry run writes none: `forge test` is never one, so
+    /// that was checked on a local chain.)
+    function test_Records_ADeployWritesTheChainsRecord() public {
+        string memory dir = "cache/deploy-records-written/subens";
+        string memory path = string.concat(dir, "/31337-subens.json");
+        vm.createDir(dir, true);
+        if (vm.exists(path)) vm.removeFile(path);
+        ProductionSubEns s = _script(admin);
+        vm.etch(admin, hex"00");
+        s.setRecords(dir, true);
+        (address registry, address registrar) = s.run();
+        string memory json = vm.readFile(path);
+        vm.removeFile(path);
+        assertEq(vm.parseJsonAddress(json, ".l2Registry"), registry);
+        assertEq(vm.parseJsonAddress(json, ".wocoRegistrar"), registrar);
+        assertEq(vm.parseJsonAddress(json, ".registryAdmin"), admin);
+    }
+
     /// The addresses checked are the ones the deploy produced.
     function test_Run_TheCheckedAddressesAreTheDeployedOnes() public {
         ProductionSubEns s = _script(admin);
@@ -251,6 +317,17 @@ contract TwoSignerSafe {
 
     function isOwner(address a) external pure returns (bool) {
         return a == address(uint160(0x5165)) || a == address(uint160(0x50000001));
+    }
+}
+
+/// Answers like a Safe singleton that lists every address as an owner.
+contract AnySignerSafe {
+    function getThreshold() external pure returns (uint256) {
+        return 1;
+    }
+
+    function isOwner(address) external pure returns (bool) {
+        return true;
     }
 }
 
@@ -298,5 +375,11 @@ contract ProductionSubEns is DeploySubEnsRegistry {
 
     function _recordsDir() internal view override returns (string memory) {
         return recordsDir;
+    }
+
+    /// The test file's OTHER_PROD_CHAIN: every production check applies, but
+    /// no pinned Safe refuses the test's own Safe first.
+    function _isStandInProductionChain(uint256 id) internal pure override returns (bool) {
+        return id == 999_999;
     }
 }
