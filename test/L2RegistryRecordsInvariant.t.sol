@@ -42,6 +42,9 @@ contract RecordsHandler is Test {
 
     address[4] internal people;
     string[3] internal labels;
+    /// A name below the base that no handler ever mints: always one that does
+    /// not exist, for a run in which every label stays held.
+    bytes32 public immutable neverMinted;
 
     // ── The model ──────────────────────────────────────────────────────────
     mapping(bytes32 node => address) public modelOwner;
@@ -53,7 +56,10 @@ contract RecordsHandler is Test {
     // ── Witnesses ──────────────────────────────────────────────────────────
     /// Every action can be refused, so "the model never disagreed" is only
     /// evidence if each kind of attempt was made — and Foundry checks these
-    /// after EVERY run, so each run must make them.
+    /// after EVERY run, so each run must make them. The ones a run can miss by
+    /// chance are aimed at until made (`write`, `clear`, `delegateTries`), as
+    /// the ledger handler's `replace` does: left to chance, four CI runs and 1
+    /// of 60 fuzz seeds here (2026-12-06) had a run that never made one.
     uint256 public ownershipChanges;
     uint256 public acceptedWrites;
     uint256 public refusedWrites;
@@ -79,9 +85,29 @@ contract RecordsHandler is Test {
     constructor(L2Registry registry_, address admin_) {
         registry = registry_;
         admin = admin_;
-        baseNode = registry_.baseNode();
+        bytes32 base = registry_.baseNode();
+        baseNode = base;
         people = [makeAddr("alice"), makeAddr("bob"), makeAddr("carol"), makeAddr("dave")];
         labels = ["venue", "shop", "band"];
+        neverMinted = keccak256(abi.encodePacked(base, keccak256(bytes("never-minted"))));
+    }
+
+    /// The first label from `seed` on that nobody holds, else `neverMinted`.
+    function _absentNode(uint256 seed) internal view returns (bytes32) {
+        for (uint256 j; j < labels.length; ++j) {
+            bytes32 node = nodeAt(seed % labels.length + j);
+            if (modelOwner[node] == address(0)) return node;
+        }
+        return neverMinted;
+    }
+
+    /// The first label from `seed` on that someone holds, or zero if none is held.
+    function _heldNode(uint256 seed) internal view returns (bytes32) {
+        for (uint256 j; j < labels.length; ++j) {
+            bytes32 node = nodeAt(seed % labels.length + j);
+            if (modelOwner[node] != address(0)) return node;
+        }
+        return bytes32(0);
     }
 
     function nodeAt(uint256 i) public view returns (bytes32) {
@@ -210,6 +236,12 @@ contract RecordsHandler is Test {
     /// rather than waiting for the other actions to line one up.
     function delegateTries(uint256 labelSeed, uint256 delegateSeed, bool forAll, uint256 valueSeed) external {
         bytes32 node = nodeAt(labelSeed);
+        // Coverage first: a held name, so the attempt, the self-transfer and
+        // the one over a record (all three counted below) are made.
+        if (delegateAttempts == 0) {
+            bytes32 held = _heldNode(labelSeed);
+            if (held != bytes32(0)) node = held;
+        }
         address holder = modelOwner[node];
         if (holder == address(0)) return;
         // The clause this action exists to exercise is "the records survive a move
@@ -282,6 +314,14 @@ contract RecordsHandler is Test {
 
     function write(uint256 labelSeed, uint256 writerSeed, bool asHolder, uint8 kind, uint256 valueSeed) external {
         bytes32 node = nodeAt(labelSeed);
+        // Coverage first: a write to a name that does not exist, then one that
+        // lands (a held name, by its holder), before the fuzzer's own choice.
+        if (writesToAbsentNames == 0) {
+            node = _absentNode(labelSeed);
+        } else if (acceptedWrites == 0) {
+            bytes32 held = _heldNode(labelSeed);
+            if (held != bytes32(0)) (node, asHolder) = (held, true);
+        }
         address writer = _pickWriter(node, writerSeed, asHolder);
         bool present = modelOwner[node] != address(0);
         bool expected = present
@@ -320,6 +360,11 @@ contract RecordsHandler is Test {
 
     function clear(uint256 labelSeed, uint256 writerSeed, bool asHolder) external {
         bytes32 node = nodeAt(labelSeed);
+        // Coverage first: a clear that lands (a held name, by its holder).
+        if (acceptedClears == 0) {
+            bytes32 held = _heldNode(labelSeed);
+            if (held != bytes32(0)) (node, asHolder) = (held, true);
+        }
         address writer = _pickWriter(node, writerSeed, asHolder);
         // The holder only: a registrar is refused even when enrolled, and so
         // are the holder's approvees and operators.
@@ -339,8 +384,9 @@ contract RecordsHandler is Test {
     // ── Model helpers ──────────────────────────────────────────────────────
 
     /// Half the attempts come from the holder itself, when there is one, so
-    /// every run lands writes and clears; the rest from anyone who might try —
-    /// the four people, the registrar, the admin.
+    /// most runs land many writes and clears (one is made sure of in `write`
+    /// and `clear`); the rest from anyone who might try — the four people, the
+    /// registrar, the admin.
     function _pickWriter(bytes32 node, uint256 seed, bool asHolder) internal view returns (address) {
         if (asHolder && modelOwner[node] != address(0)) return modelOwner[node];
         uint256 k = seed % (people.length + 2);
