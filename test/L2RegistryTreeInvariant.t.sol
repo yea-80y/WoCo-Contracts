@@ -44,6 +44,10 @@ contract TreeHandler is Test {
     bool[COUNT] public everMinted;
 
     // ── Witnesses ──────────────────────────────────────────────────────────
+    /// Foundry checks each of these after EVERY run, so each run must make
+    /// them: the action that counts one aims at it while it is still zero, as
+    /// the records handler does. Left to chance, 2 of 40 fuzz seeds
+    /// (2026-12-06) had a run that never made one.
     uint256 public deepMints;
     uint256 public refusedForChildren;
     uint256 public releasesByParent;
@@ -106,6 +110,45 @@ contract TreeHandler is Test {
         return people[seed % people.length];
     }
 
+    /// The first index from `seed`'s on (1 to COUNT - 1, wrapping) that `ok`
+    /// accepts.
+    function _firstFrom(uint256 seed, function(uint256) internal view returns (bool) ok)
+        internal
+        view
+        returns (uint256, bool)
+    {
+        uint256 start = _idx(seed);
+        for (uint256 k; k < COUNT - 1; ++k) {
+            uint256 j = 1 + ((start - 1 + k) % (COUNT - 1));
+            if (ok(j)) return (j, true);
+        }
+        return (0, false);
+    }
+
+    /// Free, beneath a held name other than the base.
+    function _deepMintable(uint256 j) internal view returns (bool) {
+        return parentIdx[j] != 0 && modelOwner[j] == address(0) && modelOwner[parentIdx[j]] != address(0);
+    }
+
+    /// Held, with a held child.
+    function _heldParent(uint256 j) internal view returns (bool) {
+        return modelOwner[j] != address(0) && liveChildren(j) != 0;
+    }
+
+    /// Held and childless, beneath a held name other than the base whose
+    /// holder is someone else.
+    function _parentReleasable(uint256 j) internal view returns (bool) {
+        uint256 p = parentIdx[j];
+        return p != 0 && modelOwner[j] != address(0) && liveChildren(j) == 0 && modelOwner[p] != address(0)
+            && modelOwner[p] != modelOwner[j];
+    }
+
+    /// Held, beneath a held name other than the base.
+    function _parentMovable(uint256 j) internal view returns (bool) {
+        uint256 p = parentIdx[j];
+        return p != 0 && modelOwner[j] != address(0) && modelOwner[p] != address(0);
+    }
+
     /// Mints the whole tree, parents first, each name to someone other than
     /// its parent's holder. Called once from `setUp`, so every run starts from
     /// a full tree and every rule is reachable from its first call.
@@ -129,6 +172,11 @@ contract TreeHandler is Test {
     /// does — or, when `byStranger`, someone who may not.
     function mint(uint256 seed, uint256 toSeed, bool byStranger) external {
         uint256 i = _idx(seed);
+        // Coverage first: a mint beneath a name, by its holder.
+        if (deepMints == 0) {
+            (uint256 j, bool found) = _firstFrom(seed, _deepMintable);
+            if (found) (i, byStranger) = (j, false);
+        }
         uint256 p = parentIdx[i];
         address to = _person(toSeed);
         // Mostly a holder other than the parent's, so that a parent acting on
@@ -160,6 +208,15 @@ contract TreeHandler is Test {
 
     function release(uint256 seed, uint256 bySeed, uint8 who) external {
         uint256 i = _idx(seed);
+        // Coverage first: a holder's release refused for its children, then a
+        // parent's holder releasing a childless child.
+        if (refusedForChildren == 0) {
+            (uint256 j, bool found) = _firstFrom(seed, _heldParent);
+            if (found) (i, who) = (j, 0);
+        } else if (releasesByParent == 0) {
+            (uint256 j, bool found) = _firstFrom(seed, _parentReleasable);
+            if (found) (i, who) = (j, 1);
+        }
         uint256 p = parentIdx[i];
         address holder = modelOwner[i];
         address parentHolder = p == 0 ? address(0) : modelOwner[p];
@@ -188,12 +245,19 @@ contract TreeHandler is Test {
 
     function parentTransfer(uint256 seed, uint256 bySeed, uint256 toSeed, bool asParent) external {
         uint256 i = _idx(seed);
+        // Coverage first: a child moved by its parent's holder, to someone new.
+        bool aim;
+        if (parentTransfers == 0) {
+            (uint256 j, bool found) = _firstFrom(seed, _parentMovable);
+            if (found) (i, asParent, aim) = (j, true, true);
+        }
         uint256 p = parentIdx[i];
         address holder = modelOwner[i];
         address parentHolder = p == 0 ? address(0) : modelOwner[p];
         address by = asParent && parentHolder != address(0) ? parentHolder : _person(bySeed);
         if (asParent && p == 0) by = admin;
         address to = _person(toSeed);
+        if (aim && to == holder) to = _person(toSeed % 4 + 1);
         bool expected = holder != address(0) && parentHolder != address(0) && by == parentHolder && to != holder;
 
         vm.prank(by);
@@ -223,8 +287,15 @@ contract TreeHandler is Test {
 
     function adminTransfer(uint256 seed, uint256 toSeed) external {
         uint256 i = _idxPreferringParents(seed);
+        // Coverage first: a name with children seized, to someone new.
+        bool aim;
+        if (adminTransfersOverChildren == 0) {
+            (uint256 j, bool found) = _firstFrom(seed, _heldParent);
+            if (found) (i, aim) = (j, true);
+        }
         address holder = modelOwner[i];
         address to = _person(toSeed);
+        if (aim && to == holder) to = _person(toSeed % 4 + 1);
         bool expected = holder != address(0) && to != holder;
 
         vm.prank(admin);
