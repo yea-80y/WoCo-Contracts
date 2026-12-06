@@ -1,0 +1,3 @@
+{
+  "note": "Test fixture: an earlier deploy's record on this chain, which a new deploy must never write over"
+}

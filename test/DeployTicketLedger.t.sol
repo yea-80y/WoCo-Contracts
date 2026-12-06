@@ -221,36 +221,51 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         assertEq(ledger.disputeAuthority(), owner);
     }
 
-    /// A genuine Safe listing our signer is still not OUR Safe: on Arbitrum One
-    /// the owner is pinned to the address (Fable F3).
-    function test_ArbitrumOne_RefusesAnyOtherGenuineSafe() public {
+    /// Version 3's time rules are argued for Base's clock (audit 1290 L-3): no
+    /// Arbitrum One deploy, even with WoCo's Safe there and the confirmation set.
+    /// (Arbitrum One's pin and confirmation stay tested by the sub-ENS script's
+    /// production tests, which share them.)
+    function test_ArbitrumOne_RefusedForVersion3() public {
         vm.chainId(42161);
+        _etchSafe(WOCO_SAFE);
+        TestableDeployTicketLedger s = _script(WOCO_SAFE, sponsor, 1_000);
+        s.setConfirmArbitrumOne(true);
+        vm.expectRevert(bytes(NOT_ON_ARBITRUM));
+        s.run();
+    }
+
+    /// The chain refusal comes first: it does not depend on any other input.
+    function test_ArbitrumOne_RefusedBeforeAnyOtherCheck() public {
+        vm.chainId(42161);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        vm.expectRevert(bytes(NOT_ON_ARBITRUM));
+        s.run();
+    }
+
+    /// Nor any other production chain nobody has read the clock notes for
+    /// (OP Mainnet here), whatever Safe and confirmations it is given.
+    function test_UnreviewedChain_Refused() public {
+        vm.chainId(10);
         _etchSafe(owner);
         TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
         s.setConfirmArbitrumOne(true);
-        vm.expectRevert(bytes("INITIAL_OWNER is not the WoCo owner Safe"));
+        s.setConfirmBase(true);
+        vm.expectRevert(bytes(NOT_ON_ARBITRUM));
         s.run();
     }
 
-    function test_ArbitrumOne_AcceptsTheWoCoOwnerSafe() public {
-        vm.chainId(42161);
-        _etchSafe(WOCO_SAFE);
-        TestableDeployTicketLedger s = _script(WOCO_SAFE, sponsor, 1_000);
-        s.setConfirmArbitrumOne(true);
-        WoCoTicketLedger ledger = s.run();
-        assertEq(ledger.owner(), WOCO_SAFE);
-        assertEq(ledger.disputeAuthority(), WOCO_SAFE);
+    /// The production script itself lists Base and nothing else (the harness
+    /// adds a stand-in chain for the Safe-check tests).
+    function test_V3Chains_BaseOnly() public {
+        V3ChainsProbe p = new V3ChainsProbe();
+        assertTrue(p.reviewed(8453));
+        assertFalse(p.reviewed(42161));
+        assertFalse(p.reviewed(10));
+        assertFalse(p.reviewed(OTHER_PROD_CHAIN));
     }
 
-    /// Audit 1155 I-6: the production deploy needs the explicit switch, even with
-    /// every other input right.
-    function test_ArbitrumOne_RefusesWithoutTheConfirmation() public {
-        vm.chainId(42161);
-        _etchSafe(WOCO_SAFE);
-        TestableDeployTicketLedger s = _script(WOCO_SAFE, sponsor, 1_000);
-        vm.expectRevert(bytes("Set CONFIRM_ARBITRUM_ONE_DEPLOY=true to deploy on Arbitrum One"));
-        s.run();
-    }
+    string constant NOT_ON_ARBITRUM =
+        "ledger v3's time rules are written for Base: it deploys on Base (8453) or a testnet only";
 
     /// Other chains never need it.
     function test_OtherChains_NeedNoConfirmation() public {
@@ -266,6 +281,205 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         assertEq(owner.code.length, 0);
         assertEq(ledger.owner(), owner);
     }
+
+    // ── Base: pinned like Arbitrum One, behind its own confirmation ──────────
+
+    function test_Base_RefusesWithoutTheConfirmation() public {
+        vm.chainId(8453);
+        _etchSafe(owner);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        vm.expectRevert(bytes("Set CONFIRM_BASE_DEPLOY=true to deploy on Base"));
+        s.run();
+    }
+
+    /// A confirmation names its chain: Arbitrum One's never confirms Base.
+    function test_Base_AnArbitrumConfirmationDoesNotCount() public {
+        vm.chainId(8453);
+        _etchSafe(owner);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setConfirmArbitrumOne(true);
+        vm.expectRevert(bytes("Set CONFIRM_BASE_DEPLOY=true to deploy on Base"));
+        s.run();
+    }
+
+    /// Until the owner's Base Safe exists and its address is pinned in review,
+    /// no Base deploy runs, whatever genuine Safe is offered. (When it is
+    /// pinned, this test gives way to the Arbitrum One pair's twins.)
+    function test_Base_RefusesWhileTheBaseSafeIsUnpinned() public {
+        vm.chainId(8453);
+        _etchSafe(owner);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setConfirmBase(true);
+        vm.expectRevert(bytes("WOCO_OWNER_SAFE_BASE is not set: pin the Base owner Safe in review before a Base deploy"));
+        s.run();
+    }
+
+    // ── The replacement delegate: chosen before the deploy ───────────────────
+    // Any address ever made a sponsor, the constructor's included, is retired as
+    // a delegate for good (audit 1286 L-3), so the delegate is picked first and
+    // checked against every role this deploy hands out.
+
+    /// Delegates are not registered on chain and swaps are off by default
+    /// (owner 2026-11-23), so a production deploy needs none: a delegate key
+    /// made later only has to be one that was never a sponsor.
+    function test_Production_DeploysWithNoDelegate() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setDelegates(address(0), address(0));
+        assertEq(s.run().owner(), owner);
+    }
+
+    function test_Production_DeploysWithADelegateAndNoStandby() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setDelegates(DELEGATE, address(0));
+        WoCoTicketLedger ledger = s.run();
+        assertFalse(ledger.retiredDelegates(DELEGATE));
+    }
+
+    /// A standby with nothing to stand in for is an input mistake (the two
+    /// were likely swapped), on every chain.
+    function test_Refuses_AStandbyWithoutADelegate() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setDelegates(address(0), STANDBY);
+        vm.expectRevert(bytes(STANDBY_WITHOUT_DELEGATE));
+        s.run();
+    }
+
+    function test_Production_RefusesAStandbyWithoutADelegate() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setDelegates(address(0), STANDBY);
+        vm.expectRevert(bytes(STANDBY_WITHOUT_DELEGATE));
+        s.run();
+    }
+
+    function test_Testnets_NeedNoDelegate() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setDelegates(address(0), address(0));
+        assertEq(s.run().owner(), owner);
+    }
+
+    /// A rehearsal with an EOA owner names no Safe signer either: an unset
+    /// delegate is not compared with an unset signer.
+    function test_Testnets_NeedNoDelegateNorSigner() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setDelegates(address(0), address(0));
+        s.setOwnerSigner(address(0));
+        assertEq(s.run().owner(), owner);
+    }
+
+    function test_Refuses_TheSponsorAsDelegate() public {
+        _refusesDelegate(sponsor, STANDBY, "PLANNED_DELEGATE must not be the sponsor: an address ever made a sponsor can never be a delegate");
+    }
+
+    function test_Refuses_TheSponsorAsStandby() public {
+        _refusesDelegate(DELEGATE, sponsor, "STANDBY_DELEGATE must not be the sponsor: an address ever made a sponsor can never be a delegate");
+    }
+
+    function test_Refuses_TheDeployerAsDelegate() public {
+        _refusesDelegate(vm.addr(SCRIPT_DEPLOYER_PK), STANDBY, "PLANNED_DELEGATE must not be the deployer");
+    }
+
+    function test_Refuses_TheDeployerAsStandby() public {
+        _refusesDelegate(DELEGATE, vm.addr(SCRIPT_DEPLOYER_PK), "STANDBY_DELEGATE must not be the deployer");
+    }
+
+    function test_Refuses_TheOwnerAsDelegate() public {
+        _refusesDelegate(owner, STANDBY, "PLANNED_DELEGATE must not be the owner");
+    }
+
+    function test_Refuses_TheOwnerAsStandby() public {
+        _refusesDelegate(DELEGATE, owner, "STANDBY_DELEGATE must not be the owner");
+    }
+
+    function test_Refuses_TheSignerAsDelegate() public {
+        _refusesDelegate(SAFE_SIGNER, STANDBY, "PLANNED_DELEGATE must not be the owner Safe's signer");
+    }
+
+    function test_Refuses_TheSignerAsStandby() public {
+        _refusesDelegate(DELEGATE, SAFE_SIGNER, "STANDBY_DELEGATE must not be the owner Safe's signer");
+    }
+
+    function test_Refuses_TheStandbyAsTheDelegate() public {
+        _refusesDelegate(DELEGATE, DELEGATE, "STANDBY_DELEGATE must not be PLANNED_DELEGATE");
+    }
+
+    /// The same checks hold off testnets, behind every production check.
+    function test_Production_RefusesTheSponsorAsDelegate() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        _refusesDelegate(sponsor, STANDBY, "PLANNED_DELEGATE must not be the sponsor: an address ever made a sponsor can never be a delegate");
+    }
+
+    function test_Run_TheDelegatesStayEligible() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        WoCoTicketLedger ledger = _script(owner, sponsor, 1_000).run();
+        assertFalse(ledger.retiredDelegates(DELEGATE));
+        assertFalse(ledger.retiredDelegates(STANDBY));
+        assertTrue(ledger.retiredDelegates(sponsor), "the constructor's sponsor is retired as a delegate");
+    }
+
+    function _refusesDelegate(address delegate, address standby, string memory reason) internal {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setDelegates(delegate, standby);
+        vm.expectRevert(bytes(reason));
+        s.run();
+    }
+
+    // ── Addresses never repeat across chains (Phase 5 gate G2) ───────────────
+
+    function test_Refuses_AnAddressARecordNames() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setRecords("test/fixtures/deploy-records-collision", false);
+        vm.expectRevert(
+            bytes("the ledger would land at an address a WoCo deployment record already names: deploy from a fresh key")
+        );
+        s.run();
+    }
+
+    /// A local-chain record never counts: tests write and remove them beside
+    /// the real records while other suites run. The address that refuses above
+    /// passes when only a 31337 file names it.
+    function test_Records_ALocalChainRecordDoesNotCount() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setRecords("test/fixtures/deploy-records-local", false);
+        assertFalse(s.recordsMention(0xCF75462c9e7fFf4eEB0c50185087a0fb9A056d2b));
+        assertEq(s.run().owner(), owner);
+    }
+
+    /// The check reads the real records, case ignored: both Arbitrum One
+    /// ledgers, and the old deployer's first two contracts (its nonce 0 and 1),
+    /// which is where that key's first Base deploys would land.
+    function test_Records_TheRealRecordsAreRead() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        assertTrue(s.recordsMention(0x5cD8394EF7A4E50403fF72d6aDDd4582332A6050), "ledger v2");
+        assertTrue(s.recordsMention(0xEa6Eb3E153164c451A3CCdc41e1D93Cc76Ba65A2), "ledger v1");
+        assertTrue(s.recordsMention(0x172031E6a8428617B05F2002e0e278bb8fb3Ed8A), "0xff97 nonce 0");
+        assertTrue(s.recordsMention(0x8630000177d44ec12e4752Ae0C8b26390d30A2B6), "0xff97 nonce 1");
+        assertFalse(s.recordsMention(0xCF75462c9e7fFf4eEB0c50185087a0fb9A056d2b), "this test's first address");
+    }
+
+    function test_Refuses_WhenTheChainsRecordExists() public {
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setRecords("test/fixtures/deploy-records-existing", true);
+        vm.expectRevert(
+            bytes(
+                "test/fixtures/deploy-records-existing/31337-ledger3.json exists: move the earlier deploy's record aside first, never write over it"
+            )
+        );
+        s.run();
+    }
+
+    address constant SAFE_SIGNER = address(uint160(0x5165));
+    address constant DELEGATE = address(uint160(0xDE1E6A7E));
+    address constant STANDBY = address(uint160(0x57A9DB1E));
+    string constant STANDBY_WITHOUT_DELEGATE =
+        "STANDBY_DELEGATE without PLANNED_DELEGATE: name the delegate it stands in for";
 }
 
 /// Answers like a Safe whose one signer is `SIGNER`; no storage, so its code can be etched.
@@ -283,6 +497,7 @@ contract MockSafe {
 
 contract TestableDeployTicketLedger is DeployWoCoTicketLedger {
     Config internal cfg;
+    string internal recordsDir = "deployments";
 
     constructor(uint256 deployerPk_, address owner_, address sponsor_, uint256 perHour_) {
         cfg.deployerPk = deployerPk_;
@@ -290,6 +505,8 @@ contract TestableDeployTicketLedger is DeployWoCoTicketLedger {
         cfg.ownerSigner = address(uint160(0x5165));
         cfg.sponsor = sponsor_;
         cfg.perHour = perHour_;
+        cfg.delegate = address(uint160(0xDE1E6A7E));
+        cfg.standbyDelegate = address(uint160(0x57A9DB1E));
         cfg.writeDeploymentRecord = false;
     }
 
@@ -301,7 +518,39 @@ contract TestableDeployTicketLedger is DeployWoCoTicketLedger {
         cfg.confirmArbitrumOne = v;
     }
 
+    function setConfirmBase(bool v) external {
+        cfg.confirmBase = v;
+    }
+
+    function setDelegates(address delegate_, address standby_) external {
+        cfg.delegate = delegate_;
+        cfg.standbyDelegate = standby_;
+    }
+
+    function setRecords(string memory dir, bool write) external {
+        recordsDir = dir;
+        cfg.writeDeploymentRecord = write;
+    }
+
     function _config() internal view override returns (Config memory) {
         return cfg;
+    }
+
+    function _recordsDir() internal view override returns (string memory) {
+        return recordsDir;
+    }
+
+    /// Base is unpinned until the owner's Safe exists there, so the Safe checks
+    /// are exercised on a stand-in production chain (the test file's
+    /// OTHER_PROD_CHAIN). Arbitrum One and every other chain stay refused.
+    function _isV3ProductionChain(uint256 id) internal pure override returns (bool) {
+        return id == 8453 || id == 999_999;
+    }
+}
+
+/// Reads the production script's own chain list, with no harness override.
+contract V3ChainsProbe is DeployWoCoTicketLedger {
+    function reviewed(uint256 id) external pure returns (bool) {
+        return _isV3ProductionChain(id);
     }
 }
