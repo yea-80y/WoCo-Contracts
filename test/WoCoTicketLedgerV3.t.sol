@@ -2360,6 +2360,25 @@ contract WoCoTicketLedgerV3Test is Test {
 
     /// I-3: after the end the dispute authority still cancels and stops the
     /// notes; the organiser can still void its own signatures.
+    /// I-3: a cancelled event answers "already cancelled" before "too late",
+    /// as every other organiser path does, so a retry of a cancel that landed
+    /// reads as done, whoever cancelled and whenever.
+    function test_Audit1286_CancelledAnswersBeforeEnded() public {
+        bytes32 early = _register();
+        bytes32 forced = _register();
+        vm.prank(organiser);
+        ledger.cancelEvent(early);
+        vm.warp(END_TS);
+        vm.prank(owner);
+        ledger.forceCancelEvent(forced);
+        vm.expectRevert(WoCoTicketLedger.AlreadyCancelled.selector);
+        vm.prank(organiser);
+        ledger.cancelEvent(early);
+        vm.expectRevert(WoCoTicketLedger.AlreadyCancelled.selector);
+        vm.prank(orgKey);
+        ledger.cancelEvent(forced);
+    }
+
     function test_Audit1286_AfterTheEndOnlyTheDisputeAuthorityCancels() public {
         bytes32 id = _register();
         (, bytes32[] memory leaves) = _sell(id, 2);

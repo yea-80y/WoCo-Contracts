@@ -229,6 +229,9 @@ contract LedgerHandler is Test {
     bool public keyMoveRefusedWrongly;
     /// Set if an organiser cancel landed at or after the event's end.
     bool public organiserCancelAfterEnd;
+    /// Organiser cancels tried on an ended live event (must all be refused).
+    uint256 public lateCancelAttempts;
+    uint256 internal cancelCalls;
     uint256 public usedKeyReturnAttempts;
     /// Tries of the key just left after retiring to the account itself.
     uint256 public selfRetireReturns;
@@ -2159,11 +2162,20 @@ contract LedgerHandler is Test {
     }
 
     /// The organiser cancels; from the event's end it must be refused (audit
-    /// 1286 I-3), so an ended event is beyond its organiser key.
+    /// 1286 I-3), so an ended event is beyond its organiser key. Every other
+    /// call, the first of each sequence among them, is a late one (a counter,
+    /// not a fuzzed pick): an ended live event, registered here if the pick is
+    /// not one.
     function cancelEvent(uint256 eventIndex) external {
         if (eventIds.length == 0) return;
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
-        (uint64 endTs, ) = ledger.getEventStatus(id);
+        (uint64 endTs, bool cancelled) = ledger.getEventStatus(id);
+        if (cancelCalls++ % 2 == 0 && (cancelled || block.timestamp < endTs)) {
+            id = _registerEnding();
+            vm.warp(block.timestamp + 1);
+            (endTs, cancelled) = ledger.getEventStatus(id);
+        }
+        if (!cancelled && block.timestamp >= endTs) lateCancelAttempts++;
 
         vm.prank(stamped[id].organiser);
         try ledger.cancelEvent(id) {
@@ -2498,6 +2510,7 @@ contract WoCoTicketLedgerInvariantTest is Test {
         assertGt(handler.accountKeyRepeats(), 0, "campaign never retried an account key it already had");
         assertGt(handler.usedKeyReturnAttempts(), 0, "campaign never tried an account key it had moved away from");
         assertGt(handler.selfRetireReturns(), 0, "campaign never retired a key to the account and tried it again");
+        assertGt(handler.lateCancelAttempts(), 0, "campaign never tried an organiser cancel after the end");
         assertGt(handler.inPlaceNotes(), 0, "campaign never landed a note in place");
         assertGt(handler.termsReplayAttempts(), 0, "campaign never replayed a spent terms signature");
         assertGt(handler.outsiderKeyMoveAttempts(), 0, "campaign never tried to move a key from outside");

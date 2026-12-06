@@ -2339,7 +2339,8 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *
      *         Only before `eventEndTs` (`SalesClosed` from then, every form),
      *         like every other organiser term (audit 1286 I-3): after the end
-     *         a cancel stops only the notes not yet landed, for good, so an
+     *         a cancel on this ledger stops only the notes not yet landed, for
+     *         good (and opens refunds on payments, a cost this accepts), so an
      *         organiser key, current or leaked, could void the card tickets
      *         of every past event. An ended event is beyond its organiser
      *         key; the dispute authority can still cancel it.
@@ -2366,8 +2367,8 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     /// @dev `by` is who cancelled: the caller on the direct path, the
     ///      organiser key on the signed one (never the submitter).
     function _cancel(Event storage ev, bytes32 eventId, address by) private {
+        if (ev.cancelled)                     revert AlreadyCancelled();
         if (block.timestamp >= ev.eventEndTs) revert SalesClosed();
-        if (ev.cancelled) revert AlreadyCancelled();
         unchecked { ++_termsNonces[eventId]; }
         ev.cancelled = true;
         emit EventCancelled(eventId, by, false);
@@ -2383,6 +2384,9 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *         wired (the platform relaying `cancelEventWithSignature`), every
      *         real cancellation arrives here; and an organiser whose account
      *         is lost can no longer cancel at all.
+     *
+     *         From the event's end it is the only cancel: the organiser's own
+     *         forms refuse it (`SalesClosed`, audit 1286 I-3).
      *
      *         This is buyer-protective and one-way: it can only stop minting,
      *         open refunds and, after the end, stop notes not yet landed;
