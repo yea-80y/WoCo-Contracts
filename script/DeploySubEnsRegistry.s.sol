@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {console} from "forge-std/Script.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 import {WoCoDeployGuards} from "./WoCoDeployGuards.sol";
 import {WoCoSubEnsDeployer} from "../src/WoCoSubEnsDeployer.sol";
 import {WoCoRegistrar} from "../src/WoCoRegistrar.sol";
@@ -31,20 +32,32 @@ import {L2Resolver} from "../src/durin/L2Resolver.sol";
 ///                               (the NAMES key, never the ticket key).
 ///        REGISTRY_ADMIN       — the Safe. Holds the admin seat from
 ///                               construction, and so owns the registrar.
-///                               REQUIRED. Off testnets: an official Safe on this
-///                               chain (the ledger script's checks), and on
-///                               Arbitrum One and Base exactly WoCo's owner Safe.
-///        REGISTRY_ADMIN_SIGNER — off testnets: one signer of that Safe.
+///                               REQUIRED. Off testnets only Arbitrum One and
+///                               Base are accepted, and there it must be exactly
+///                               WoCo's owner Safe, an official Safe on that
+///                               chain (the ledger script's checks).
+///        REGISTRY_ADMIN_SIGNER — off testnets: one signer of that Safe, never
+///                               the sponsor or the deployer. Neither the
+///                               deployer nor the sponsor may be any owner of
+///                               the Safe: once it is m-of-n, every owner's key
+///                               signs for it.
 ///        CONFIRM_BASE_DEPLOY / CONFIRM_ARBITRUM_ONE_DEPLOY — that chain only.
 ///      Optional: WRITE_DEPLOYMENT_RECORD (default true off the local chain)
 ///      writes `deployments/{chainId}-subens.json`, never over an existing one.
-///      It is written in the simulation: a dry run must set it to false, or
-///      the record names addresses nothing was deployed to and every later
-///      run is refused (move such a record OUT of deployments/; renaming it
-///      inside keeps it refused). Never pass --sender or --private-key, and
-///      never read a prediction from a run without --rpc-url: forge then
-///      starts that sender at nonce 1. Use a keyed RPC: a lagging node reads
-///      a stale nonce (refused, re-run).
+///      A dry run (no --broadcast) never writes it. A --broadcast run writes
+///      it in its own simulation, before the transaction is sent: if the
+///      transaction never lands, the record names addresses nothing was
+///      deployed to and every later run is refused (move such a record OUT
+///      of deployments/; renaming it inside keeps it refused). Never
+///      --resume: forge re-runs run(), which the record then refuses, or, with
+///      the record moved out, re-records from the current nonce: addresses
+///      nothing is at. After an interrupted broadcast read `cast code
+///      <printed registry>` first: code there = it landed, keep the record;
+///      none, and `cast nonce <deployer>` unchanged = move the record out and
+///      run --broadcast again. Never pass
+///      --sender or --private-key, and never read a prediction from a run
+///      without --rpc-url: forge then starts that sender at nonce 1. Use a
+///      keyed RPC: a lagging node reads a stale nonce (refused, re-run).
 ///
 ///      The parent name is NOT configurable: see `PARENT_NAME`.
 ///
@@ -59,7 +72,7 @@ import {L2Resolver} from "../src/durin/L2Resolver.sol";
 /// admin roles to the deployer first, then moved them to the Safe with two
 /// single-step, irreversible transfers. v2 does neither: one transaction, roles
 /// set at construction, nothing to rotate. The `ALLOW_EOA_ADMIN` escape hatch
-/// went with the rotation — rehearse on Arbitrum Sepolia with a Safe, as on
+/// went with the rotation — rehearse on Base Sepolia with a Safe, as on
 /// mainnet.
 ///
 /// WHY THIS DEPLOYS ITS OWN IMPLEMENTATION (WoCo-Event-App #440)
@@ -122,9 +135,16 @@ contract DeploySubEnsRegistry is WoCoDeployGuards {
             _requirePinnedProductionSafe(registryAdmin, p.confirmArbitrumOne, p.confirmBase, "REGISTRY_ADMIN");
             _requireOfficialSafe(registryAdmin, p.adminSigner, "REGISTRY_ADMIN", "REGISTRY_ADMIN_SIGNER");
             require(registryAdmin != deployerKey, "REGISTRY_ADMIN must not be the deployer");
+            // The gas key sits in a file for the deploy; the Safe's signer must never be that key.
+            require(p.adminSigner != deployerKey, "REGISTRY_ADMIN_SIGNER must not be the deployer");
             require(sponsor != registryAdmin, "SPONSOR_ADDRESS must not be the registry admin");
             require(sponsor != p.adminSigner, "SPONSOR_ADDRESS must not be the registry admin's signer");
             require(sponsor != deployerKey, "SPONSOR_ADDRESS must not be the deployer");
+            // Not only the named signer: every owner of an m-of-n Safe signs for it.
+            // These stay after _requireOfficialSafe: _safeIsOwner reads a failed
+            // call as "not an owner", safe only once a real Safe is proved.
+            require(!_safeIsOwner(registryAdmin, deployerKey), "the deployer must not be an owner of REGISTRY_ADMIN");
+            require(!_safeIsOwner(registryAdmin, sponsor), "SPONSOR_ADDRESS must not be an owner of REGISTRY_ADMIN");
         }
 
         // The deployer contract is the key's next CREATE; it creates the
@@ -176,7 +196,11 @@ contract DeploySubEnsRegistry is WoCoDeployGuards {
         console.log("NEXT - the registry admin sends, to the registry above:");
         console.logBytes(wiringCall(registrarAddress));
 
-        if (p.writeRecord) _writeDeployment(recordPath, e, registryAdmin, deployerKey, sponsor);
+        // A dry run deploys nothing, so it records nothing: a record written
+        // there would name addresses no contract is at.
+        if (p.writeRecord && !vm.isContext(VmSafe.ForgeContext.ScriptDryRun)) {
+            _writeDeployment(recordPath, e, registryAdmin, deployerKey, sponsor);
+        }
     }
 
     /// @dev The record the app's address table is checked against
