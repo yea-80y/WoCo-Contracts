@@ -115,7 +115,8 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * be the platform control this design removes.
  *
  * A LEAKED organiser key, until the account moves it, can do exactly what the
- * organiser can and nothing more: cancel (one-way, buyer-protective), set
+ * organiser can and nothing more: cancel before the end (one-way,
+ * buyer-protective; from the end only the dispute authority cancels), set
  * supply anywhere from what is minted up to `registeredSupply` (so it can also
  * undo a reduction), move the cutoff later within `MAX_SALES_EXTENSION`, move
  * or empty (`NO_SEAT`) the seat of any bearer ticket nobody has moved, until
@@ -345,8 +346,11 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * NOTE FOR THE PAYMENTS SPEC: WoCoEventV2 ordered cancel-before-withdraw
  * inside one contract (`cancelEvent` reverted `AlreadyWithdrawn`). Split
  * apart, this ledger cannot see whether payments has paid out, so the state
- * (cancelled = true, withdrawn = true) is reachable: an organiser may withdraw
- * on payments after release, then cancel here. Payments MUST therefore treat
+ * (cancelled = true, withdrawn = true) is reachable: release comes after the
+ * end, and the dispute authority may cancel after it (`forceCancelEvent`; the
+ * organiser's own cancels end at `eventEndTs`, audit 1286 I-3). A refund the
+ * organiser wants after the end is payments' business, or the dispute
+ * authority's. Payments MUST therefore treat
  * `cancelled` as NECESSARY BUT NOT SUFFICIENT for a refund and gate on its own
  * withdrawn/balance state. `cancelled` opens refunds only out of escrow that
  * payments still holds.
@@ -1991,7 +1995,8 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *      root or slot leaf, so a submitter can vary nothing. Sets `held`: the
      *      holder moves the ticket freely from then on, and no replacement or
      *      second note reaches it. Not stopped by `disableBearerMints`. No
-     *      deadline. Cancellation after the end stops notes not yet used.
+     *      deadline. A cancellation stops notes not yet used; after the end
+     *      only the dispute authority can cancel (`forceCancelEvent`).
      *
      *      This is the ONE flow in which a signature is held to be submitted
      *      later (the note waits in the buyer's sealed receipt): it is safe
@@ -2331,6 +2336,13 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *         sponsor capability to "append slots" and nothing more. The
      *         platform cancels through `forceCancelEvent`, which is a
      *         separate, separately-visible power.
+     *
+     *         Only before `eventEndTs` (`SalesClosed` from then, every form),
+     *         like every other organiser term (audit 1286 I-3): after the end
+     *         a cancel stops only the notes not yet landed, for good, so an
+     *         organiser key, current or leaked, could void the card tickets
+     *         of every past event. An ended event is beyond its organiser
+     *         key; the dispute authority can still cancel it.
      */
     function cancelEvent(bytes32 eventId) external {
         _cancel(_directTerms(eventId), eventId, msg.sender);
@@ -2354,6 +2366,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     /// @dev `by` is who cancelled: the caller on the direct path, the
     ///      organiser key on the signed one (never the submitter).
     function _cancel(Event storage ev, bytes32 eventId, address by) private {
+        if (block.timestamp >= ev.eventEndTs) revert SalesClosed();
         if (ev.cancelled) revert AlreadyCancelled();
         unchecked { ++_termsNonces[eventId]; }
         ev.cancelled = true;

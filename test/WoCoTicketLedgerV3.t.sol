@@ -432,7 +432,8 @@ contract WoCoTicketLedgerV3Test is Test {
     }
 
     /// A cancelled event's sales are refunded: no note, whether the cancel came
-    /// before the end or after it.
+    /// before the end (the organiser's) or after it (the dispute authority's;
+    /// the organiser can no longer cancel then, audit 1286 I-3).
     function test_Note_RefusedOnACancelledEvent() public {
         bytes32 id = _register();
         (, bytes32[] memory leaves) = _sell(id, 1);
@@ -444,8 +445,8 @@ contract WoCoTicketLedgerV3Test is Test {
         _noteRefused(id, 0, BURNER, leaves, WoCoTicketLedger.AlreadyCancelled.selector);
 
         vm.warp(END_TS + 1 days);
-        vm.prank(organiser);
-        ledger.cancelEvent(late);
+        vm.prank(owner);
+        ledger.forceCancelEvent(late);
         _noteRefused(late, 0, BURNER, lateLeaves, WoCoTicketLedger.AlreadyCancelled.selector);
     }
 
@@ -2327,5 +2328,50 @@ contract WoCoTicketLedgerV3Test is Test {
             ledger.replaceApproved(id, items, a, sig);
         }
         _replaceApproved(id, 0, 5);
+    }
+
+    /// I-3: every organiser cancel ends at the event's end: the account, the
+    /// key sending it, and the key's signature, all refused from `eventEndTs`,
+    /// all landing one second before.
+    function test_Audit1286_OrganiserCancelsEndAtTheEnd() public {
+        bytes32[3] memory ids = [_register(), _register(), _register()];
+        vm.warp(END_TS);
+        _cancelForms(ids, true);
+        vm.warp(END_TS - 1);
+        _cancelForms(ids, false);
+        for (uint256 i; i < 3; ++i) {
+            (, bool cancelled) = ledger.getEventStatus(ids[i]);
+            assertTrue(cancelled);
+        }
+    }
+
+    function _cancelForms(bytes32[3] memory ids, bool refused) internal {
+        uint256 issued = block.timestamp;
+        bytes memory sig = _sign(ORG_KEY, ledger.cancelEventDigest(ids[2], issued, _deadline()));
+        if (refused) vm.expectRevert(WoCoTicketLedger.SalesClosed.selector);
+        vm.prank(organiser);
+        ledger.cancelEvent(ids[0]);
+        if (refused) vm.expectRevert(WoCoTicketLedger.SalesClosed.selector);
+        vm.prank(orgKey);
+        ledger.cancelEvent(ids[1]);
+        if (refused) vm.expectRevert(WoCoTicketLedger.SalesClosed.selector);
+        ledger.cancelEventWithSignature(ids[2], issued, _deadline(), sig);
+    }
+
+    /// I-3: after the end the dispute authority still cancels and stops the
+    /// notes; the organiser can still void its own signatures.
+    function test_Audit1286_AfterTheEndOnlyTheDisputeAuthorityCancels() public {
+        bytes32 id = _register();
+        (, bytes32[] memory leaves) = _sell(id, 2);
+        vm.warp(END_TS);
+        uint256 n = ledger.termsNonces(id);
+        vm.prank(organiser);
+        ledger.revokeSignatures(id);
+        assertEq(ledger.termsNonces(id), n + 1);
+        _handover(id, 0, leaves);
+        vm.prank(owner);
+        ledger.forceCancelEvent(id);
+        _noteRefused(id, 1, BURNER + 1, leaves, WoCoTicketLedger.AlreadyCancelled.selector);
+        assertEq(ledger.slotOwner(id, 0), _buyer(0));
     }
 }

@@ -227,6 +227,8 @@ contract LedgerHandler is Test {
     /// was refused.
     bool public usedKeyCameBack;
     bool public keyMoveRefusedWrongly;
+    /// Set if an organiser cancel landed at or after the event's end.
+    bool public organiserCancelAfterEnd;
     uint256 public usedKeyReturnAttempts;
     /// Tries of the key just left after retiring to the account itself.
     uint256 public selfRetireReturns;
@@ -2156,13 +2158,17 @@ contract LedgerHandler is Test {
         bearerSlotIndex.push(slot);
     }
 
+    /// The organiser cancels; from the event's end it must be refused (audit
+    /// 1286 I-3), so an ended event is beyond its organiser key.
     function cancelEvent(uint256 eventIndex) external {
         if (eventIds.length == 0) return;
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
+        (uint64 endTs, ) = ledger.getEventStatus(id);
 
         vm.prank(stamped[id].organiser);
         try ledger.cancelEvent(id) {
             stamped[id].seenCancelled = true;
+            if (block.timestamp >= endTs) organiserCancelAfterEnd = true;
         } catch {}
     }
 
@@ -2429,6 +2435,7 @@ contract WoCoTicketLedgerInvariantTest is Test {
     /// forge-config: default.invariant.runs = 40
     /// forge-config: default.invariant.depth = 800
     function invariant_CancellationIsOneWay() public view {
+        assertFalse(handler.organiserCancelAfterEnd(), "an organiser cancelled an event that had ended");
         uint256 n = handler.eventCount();
         for (uint256 i; i < n; ++i) {
             bytes32 id = handler.eventIds(i);
