@@ -32,11 +32,15 @@ import {L2Resolver} from "../src/durin/L2Resolver.sol";
 ///                               (the NAMES key, never the ticket key).
 ///        REGISTRY_ADMIN       — the Safe. Holds the admin seat from
 ///                               construction, and so owns the registrar.
-///                               REQUIRED. Off testnets: an official Safe on this
-///                               chain (the ledger script's checks), and on
-///                               Arbitrum One and Base exactly WoCo's owner Safe.
+///                               REQUIRED. Off testnets only Arbitrum One and
+///                               Base are accepted, and there it must be exactly
+///                               WoCo's owner Safe, an official Safe on that
+///                               chain (the ledger script's checks).
 ///        REGISTRY_ADMIN_SIGNER — off testnets: one signer of that Safe, never
-///                               the sponsor or the deployer.
+///                               the sponsor or the deployer. Neither the
+///                               deployer nor the sponsor may be any owner of
+///                               the Safe: once it is m-of-n, every owner's key
+///                               signs for it.
 ///        CONFIRM_BASE_DEPLOY / CONFIRM_ARBITRUM_ONE_DEPLOY — that chain only.
 ///      Optional: WRITE_DEPLOYMENT_RECORD (default true off the local chain)
 ///      writes `deployments/{chainId}-subens.json`, never over an existing one.
@@ -44,7 +48,13 @@ import {L2Resolver} from "../src/durin/L2Resolver.sol";
 ///      it in its own simulation, before the transaction is sent: if the
 ///      transaction never lands, the record names addresses nothing was
 ///      deployed to and every later run is refused (move such a record OUT
-///      of deployments/; renaming it inside keeps it refused). Never pass
+///      of deployments/; renaming it inside keeps it refused). Never
+///      --resume: forge re-runs run(), which the record then refuses, or, with
+///      the record moved out, re-records from the current nonce: addresses
+///      nothing is at. After an interrupted broadcast read `cast code
+///      <printed registry>` first: code there = it landed, keep the record;
+///      none, and `cast nonce <deployer>` unchanged = move the record out and
+///      run --broadcast again. Never pass
 ///      --sender or --private-key, and never read a prediction from a run
 ///      without --rpc-url: forge then starts that sender at nonce 1. Use a
 ///      keyed RPC: a lagging node reads a stale nonce (refused, re-run).
@@ -130,6 +140,11 @@ contract DeploySubEnsRegistry is WoCoDeployGuards {
             require(sponsor != registryAdmin, "SPONSOR_ADDRESS must not be the registry admin");
             require(sponsor != p.adminSigner, "SPONSOR_ADDRESS must not be the registry admin's signer");
             require(sponsor != deployerKey, "SPONSOR_ADDRESS must not be the deployer");
+            // Not only the named signer: every owner of an m-of-n Safe signs for it.
+            // These stay after _requireOfficialSafe: _safeIsOwner reads a failed
+            // call as "not an owner", safe only once a real Safe is proved.
+            require(!_safeIsOwner(registryAdmin, deployerKey), "the deployer must not be an owner of REGISTRY_ADMIN");
+            require(!_safeIsOwner(registryAdmin, sponsor), "SPONSOR_ADDRESS must not be an owner of REGISTRY_ADMIN");
         }
 
         // The deployer contract is the key's next CREATE; it creates the

@@ -226,6 +226,49 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         s.run();
     }
 
+    /// Every owner of an m-of-n Safe signs for it, not only the named signer:
+    /// the gas key is none of them. This Safe lists every address.
+    function test_Production_RefusesTheDeployerAsAnOwner() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        vm.etch(SAFE_L2_141, address(new ListsEverySigner()).code);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        vm.expectRevert(bytes("the deployer must not be an owner of INITIAL_OWNER"));
+        s.run();
+    }
+
+    /// Nor is the hot card key. This Safe lists the signer, the sponsor and
+    /// both delegates, but not the deployer.
+    function test_Production_RefusesTheSponsorAsAnOwner() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        vm.etch(SAFE_L2_141, address(new ListsSomeKeys()).code);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        vm.expectRevert(bytes("INITIAL_SPONSOR must not be an owner of INITIAL_OWNER"));
+        s.run();
+    }
+
+    /// Nor the delegate keys (a sponsor the Safe does not list, so these are reached).
+    function test_Production_RefusesTheDelegateAsAnOwner() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        vm.etch(SAFE_L2_141, address(new ListsSomeKeys()).code);
+        TestableDeployTicketLedger s = _script(owner, OTHER_SPONSOR, 1_000);
+        s.setDelegates(DELEGATE, address(0));
+        vm.expectRevert(bytes("PLANNED_DELEGATE must not be an owner of INITIAL_OWNER"));
+        s.run();
+    }
+
+    function test_Production_RefusesTheStandbyAsAnOwner() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        vm.etch(SAFE_L2_141, address(new ListsSomeKeys()).code);
+        TestableDeployTicketLedger s = _script(owner, OTHER_SPONSOR, 1_000);
+        s.setDelegates(OTHER_DELEGATE, STANDBY);
+        vm.expectRevert(bytes("STANDBY_DELEGATE must not be an owner of INITIAL_OWNER"));
+        s.run();
+    }
+
     function test_Production_AcceptsARealSafeOwner() public {
         vm.chainId(OTHER_PROD_CHAIN);
         _etchSafe(owner);
@@ -526,24 +569,40 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
         assertEq(vm.parseJsonBytes32(json, ".runtimeCodeHash"), address(ledger).codehash);
     }
 
-    /// Off testnets the records must be WoCo's: a directory that names nothing
-    /// (here, only a local-chain record, which never counts) would otherwise
-    /// pass every address for want of anything to compare against.
-    function test_Production_RefusesRecordsThatDoNotNameTheOwnerSafe() public {
+    /// Off testnets the records must be WoCo's, Arbitrum ones included: a
+    /// directory that names nothing (here, only a local-chain record, which
+    /// never counts) would otherwise pass every address for want of anything
+    /// to compare against.
+    function test_Production_RefusesRecordsThatDoNotNameLedgerV1() public {
         vm.chainId(OTHER_PROD_CHAIN);
         _etchSafe(owner);
         TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
         s.setRecords("test/fixtures/deploy-records-local", false);
         vm.expectRevert(
             bytes(
-                "test/fixtures/deploy-records-local does not name the WoCo owner Safe: these are not WoCo's deployment records, run from the repository root"
+                "test/fixtures/deploy-records-local does not name ledger v1 (Arbitrum One): deploy from WoCo's own checkout, with deployments/ complete"
+            )
+        );
+        s.run();
+    }
+
+    /// Naming the owner Safe is not enough: the Base records will name it too,
+    /// so a directory holding only those would pass a Safe check.
+    function test_Production_RefusesRecordsThatNameOnlyTheSafe() public {
+        vm.chainId(OTHER_PROD_CHAIN);
+        _etchSafe(owner);
+        TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
+        s.setRecords("test/fixtures/deploy-records-safe-only", false);
+        vm.expectRevert(
+            bytes(
+                "test/fixtures/deploy-records-safe-only does not name ledger v1 (Arbitrum One): deploy from WoCo's own checkout, with deployments/ complete"
             )
         );
         s.run();
     }
 
     /// The same records pass on a testnet, where a rehearsal may run anywhere.
-    function test_Testnets_NeedNoOwnerSafeInTheRecords() public {
+    function test_Testnets_NeedNoLedgerV1InTheRecords() public {
         TestableDeployTicketLedger s = _script(owner, sponsor, 1_000);
         s.setRecords("test/fixtures/deploy-records-local", false);
         assertEq(s.run().owner(), owner);
@@ -568,6 +627,8 @@ contract DeployTicketLedgerTest is ScriptEnvFixture {
     address constant SAFE_SIGNER = address(uint160(0x5165));
     address constant DELEGATE = address(uint160(0xDE1E6A7E));
     address constant STANDBY = address(uint160(0x57A9DB1E));
+    address constant OTHER_SPONSOR = address(uint160(0x50000002));
+    address constant OTHER_DELEGATE = address(uint160(0xDE1E6A7F));
     string constant STANDBY_WITHOUT_DELEGATE =
         "STANDBY_DELEGATE without PLANNED_DELEGATE: name the delegate it stands in for";
 }
@@ -651,6 +712,19 @@ contract ListsEverySigner {
 
     function isOwner(address) external pure returns (bool) {
         return true;
+    }
+}
+
+/// Answers like an m-of-n Safe whose owners are the signer 0x5165, the shared
+/// script sponsor and the test file's two delegates; never the deployer.
+contract ListsSomeKeys {
+    function getThreshold() external pure returns (uint256) {
+        return 1;
+    }
+
+    function isOwner(address a) external pure returns (bool) {
+        return a == address(uint160(0x5165)) || a == address(uint160(0x50000001))
+            || a == address(uint160(0xDE1E6A7E)) || a == address(uint160(0x57A9DB1E));
     }
 }
 

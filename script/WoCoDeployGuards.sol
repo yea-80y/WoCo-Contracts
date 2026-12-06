@@ -30,9 +30,15 @@ abstract contract WoCoDeployGuards is Script {
     string internal constant NOT_A_DEPLOY_CHAIN =
         "not a chain these scripts deploy to: Arbitrum One (42161), Base (8453) or a testnet";
 
+    /// @dev Ledger v1 on Arbitrum One. Only WoCo's Arbitrum One ledger record
+    ///      names it (the owner Safe is named by Base records too), so records
+    ///      that name it are WoCo's own with the Arbitrum records in place.
+    address internal constant WOCO_RECORDS_CANARY = 0xEa6Eb3E153164c451A3CCdc41e1D93Cc76Ba65A2;
+
     /// @dev Chains where the production checks are skipped: local and public
-    ///      testnets, where a rehearsal may use an EOA owner. Every other chain,
-    ///      including one these scripts have never seen, gets them (audit 960 I-5).
+    ///      testnets, where a rehearsal may use an EOA owner. Every other chain
+    ///      is held to them (audit 960 I-5): Arbitrum One and Base pass them
+    ///      with their pinned Safe, and any other is refused.
     function _isTestnet(uint256 id) internal pure returns (bool) {
         return id == 31337 || id == 421614 || id == 84532 || id == 11155111 || id == 11155420;
     }
@@ -149,18 +155,19 @@ abstract contract WoCoDeployGuards is Script {
     }
 
     /// @dev Several addresses against one read of the records; `whats[i]` names `addrs[i]`.
-    ///      Off testnets the records must name the Arbitrum One owner Safe, which
-    ///      WoCo's live records do: run from another directory, or with the
-    ///      records missing, the check would otherwise pass for want of anything
-    ///      to compare against.
+    ///      Off testnets the records must name `WOCO_RECORDS_CANARY`: records
+    ///      that are empty, someone else's, or missing the Arbitrum ones would
+    ///      otherwise pass every address for want of anything to compare
+    ///      against. It cannot tell a stale checkout (one missing only the
+    ///      latest record) from a complete one.
     function _requireUnrecorded(address[] memory addrs, string[] memory whats) internal view {
         bytes[] memory records = _readRecords();
         if (!_isTestnet(block.chainid)) {
             require(
-                _mentions(records, WOCO_OWNER_SAFE_ARBITRUM_ONE),
+                _mentions(records, WOCO_RECORDS_CANARY),
                 string.concat(
                     _recordsDir(),
-                    " does not name the WoCo owner Safe: these are not WoCo's deployment records, run from the repository root"
+                    " does not name ledger v1 (Arbitrum One): deploy from WoCo's own checkout, with deployments/ complete"
                 )
             );
         }

@@ -1,0 +1,5 @@
+{
+  "note": "Test fixture: a records directory holding only a Base record, which names the owner Safe but not ledger v1 on Arbitrum One.",
+  "chainId": 8453,
+  "registryAdmin": "0xD26abFb5fBd37eFBD876e87cB169286eF0f14BA2"
+}
