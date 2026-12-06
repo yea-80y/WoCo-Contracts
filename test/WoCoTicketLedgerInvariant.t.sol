@@ -228,6 +228,9 @@ contract LedgerHandler is Test {
     bool public usedKeyCameBack;
     bool public keyMoveRefusedWrongly;
     uint256 public usedKeyReturnAttempts;
+    /// Tries of the key just left after retiring to the account itself.
+    uint256 public selfRetireReturns;
+    uint256 internal returnToUsedKeyCalls;
     /// Notes that landed on a slot already on its holder's key (audit 1286 L-2).
     uint256 public inPlaceNotes;
     /// Card tickets minted per event, as the handler minted them.
@@ -235,6 +238,8 @@ contract LedgerHandler is Test {
     /// Fresh organiser keys and fresh organiser accounts, never used before.
     uint256 internal nextFreshKey = 0xF00000;
     uint256 internal nextFreshAccount;
+    /// Every account named organiser of an event the handler registered.
+    mapping(address => bool) internal isTrackedOrganiser;
     /// A key the event's key rotated away from, kept to prove it lost its power.
     mapping(bytes32 => uint256) internal retiredKey;
     bytes32[] internal rotatedEvents;
@@ -333,6 +338,7 @@ contract LedgerHandler is Test {
         bool asSeated
     ) internal {
         eventIds.push(id);
+        isTrackedOrganiser[organiser] = true;
         stamped[id] = Stamped({
             totalSupply:   supply,
             eventEndTs:    endTs,
@@ -920,12 +926,17 @@ contract LedgerHandler is Test {
 
     /// Road 4, odd pick: a delegate AT the ceiling with budget to spare (the
     /// approval road never goes past it, so without this nothing would show
-    /// the ceiling holds). A fresh event with one ticket, ceiling 1, takes its
-    /// one approved swap, recorded as `replace` records it; a second, signed
-    /// for a budget of 1000, must revert.
+    /// the ceiling holds). A fresh event with 19 direct tickets and one card
+    /// ticket, ceiling 1 (10% of the CARD tickets, floor 1; 10% of all twenty
+    /// would be 2, audit 1286 L-3), takes its one approved swap, recorded as
+    /// `replace` records it; a second, signed for a budget of 1000, must revert.
     function _pastCeiling(uint256 pick) internal returns (bool landed) {
         if (bearerMintsSeenDisabled) return false;
         bytes32 id = _registerFresh(address(this));
+        address[] memory directs = new address[](19);
+        for (uint256 i; i < 19; ++i) directs[i] = address(0x1);
+        uint256 first = ledger.batchClaimFor(id, directs, bytes32(uint256(19)), ROOT);
+        for (uint256 i; i < 19; ++i) _recordSlot(id, first + i, address(0x1));
         (uint256 slot, bool ok) = _mintBearerTo(id, vm.addr(actorKeys[0]));
         if (!ok) return false;
         address to = vm.addr(actorKeys[1 + pick % (actorKeys.length - 1)]);
@@ -1617,6 +1628,12 @@ contract LedgerHandler is Test {
     /// has no earlier key to name.
     function returnToUsedKey(uint256 orgSeed, uint256 pick) external {
         address org = orgSeed & 1 == 0 ? address(this) : ORGANISER_B;
+        // Alternate the two roads, the first call of every sequence through
+        // the account itself, so coverage never rests on what the fuzzer picks.
+        if (returnToUsedKeyCalls++ % 2 == 0) {
+            _retireToSelfThenReturn(org);
+            return;
+        }
         if (usedKeysOf[org].length < 2) {
             if (!_moveAccountKey(org, _freshKey())) return;
             if (!_moveAccountKey(org, _freshKey())) return;
@@ -1626,6 +1643,23 @@ contract LedgerHandler is Test {
         if (used[i] == accountKeyGhost[org]) i = (i + 1) % used.length;
         usedKeyReturnAttempts++;
         _moveAccountKey(org, used[i]);
+    }
+
+    /// Retire the key to the account itself, then try the key just left: it
+    /// must be refused (audit 1286 L-4: the account's address is exempt, the
+    /// key it left is not). The account ends on a fresh key in the same call,
+    /// so no other action meets an event whose key is the account itself.
+    function _retireToSelfThenReturn(address org) internal {
+        address left = accountKeyGhost[org];
+        if (left == address(0) || left == org) {
+            left = _freshKey();
+            if (!_moveAccountKey(org, left)) return;
+        }
+        if (!_moveAccountKey(org, org)) return;
+        usedKeyReturnAttempts++;
+        selfRetireReturns++;
+        _moveAccountKey(org, left);
+        _moveAccountKey(org, _freshKey());
     }
 
     /// `organiser` sets its account key to `next`; on success every event it
@@ -1661,7 +1695,9 @@ contract LedgerHandler is Test {
             address was = expectedKey[e];
             expectedKey[e] = next;
             if (was == next) continue;
-            retiredKey[e] = keyOf[was];
+            // The account's own address has no key to sign with: the last
+            // real key it left stays the one `termsByRetiredKey` tries.
+            if (keyOf[was] != 0) retiredKey[e] = keyOf[was];
             (uint64 endTs, bool cancelled) = ledger.getEventStatus(e);
             if (!cancelled && block.timestamp < endTs) rotatedEvents.push(e);
         }
@@ -1674,9 +1710,10 @@ contract LedgerHandler is Test {
     function rotateKeyUnauthorised(uint256 eventIndex, address caller) external {
         if (eventIds.length == 0) return;
         bytes32 id = eventIds[bound(eventIndex, 0, eventIds.length - 1)];
-        // Never an organiser the handler tracks: setting its own key would be
-        // a real, allowed move of its own events.
-        if (caller == stamped[id].organiser || caller == address(this) || caller == ORGANISER_B) {
+        // Never an organiser the handler tracks (the fixed two, or a fresh
+        // account `replayAcrossKeyMove` registered): setting its own key would
+        // be a real, allowed move of its own events.
+        if (isTrackedOrganiser[caller] || caller == address(this)) {
             caller = expectedKey[id];
         }
         if (caller == address(0)) caller = address(0xCAFE);
@@ -2453,6 +2490,7 @@ contract WoCoTicketLedgerInvariantTest is Test {
         assertGt(handler.preMoveReplayAttempts(), 0, "campaign never replayed a signature across a key move and back");
         assertGt(handler.accountKeyRepeats(), 0, "campaign never retried an account key it already had");
         assertGt(handler.usedKeyReturnAttempts(), 0, "campaign never tried an account key it had moved away from");
+        assertGt(handler.selfRetireReturns(), 0, "campaign never retired a key to the account and tried it again");
         assertGt(handler.inPlaceNotes(), 0, "campaign never landed a note in place");
         assertGt(handler.termsReplayAttempts(), 0, "campaign never replayed a spent terms signature");
         assertGt(handler.outsiderKeyMoveAttempts(), 0, "campaign never tried to move a key from outside");
