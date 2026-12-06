@@ -67,7 +67,10 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * it leads to cannot be undone (a mint, a forced cancel, a retirement, the
  * bearer switch), so the owner belongs on a multisig, with the dispute
  * authority on a separate signer set
- * and a standby delegate address kept ready (audit 1286 I-12).
+ * and a standby delegate address kept ready (audit 1286 I-12). The
+ * constructor puts the dispute authority on the owner: the separation exists
+ * only once the owner hands it over with `setDisputeAuthority`, and until then
+ * one signer set holds every lever (audit 1290 I-3).
  *
  * The platform keeps two powers in all: minting, within a sponsor's cap, and
  * `forceCancelEvent` through the dispute authority, which only stops sales,
@@ -139,8 +142,10 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * whatever keys on `eventEndTs`. The new key can seat bearer tickets again,
  * but not into a seat the leaked key's holder has since taken: a key holder
  * who also holds tickets can empty bearer tickets out of seats and `reseat`
- * its own tickets into them, and a `reseat` sets `held`, which puts those
- * tickets beyond the new key. A seat it empties is also free for sale until
+ * its own (direct) tickets into them. A direct ticket moves seat only with its
+ * holder's signature, so those are beyond the new key (audit 1290 I-2: the
+ * `held` a `reseat` writes decides nothing on a direct slot, since every
+ * reader of `held` first requires `bearer`). A seat it empties is also free for sale until
  * the new key restores the ticket. Accepted, not engineered out: a lever over
  * `held` tickets is the power `held` exists to remove, and every remedy left
  * is off chain: a leak is met by moving the key at once, a seat picker must
@@ -339,6 +344,11 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * `registerEvent` leaves the cutoff unbounded on purpose: registration sets an
  * event's terms before any buyer exists (collectables register a cutoff a
  * century out), while an extension changes terms that money was taken under.
+ * The cost (audit 1290 I-5): the cutoff also opens the note, so a card ticket
+ * on such an event can be neither transferred nor handed over until then, and
+ * one registered with a cutoff in milliseconds never can be. No mint path
+ * checks how far off the cutoff is: before any card sale, the registering
+ * server checks it is in seconds and within a horizon it sets.
  *
  * WHY THE CUTOFF IS MONOTONIC-INCREASE-ONLY (#294): extending it delays
  * release, which is conservative. Shortening it would pull the organiser's
@@ -773,6 +783,29 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     ///         deadline already past by the clock still holds on chain until
     ///         chain time reaches it. The remedy is the usual one:
     ///         `revokeSignatures`, or moving the slot.
+    ///
+    ///         Operating on an OP Stack chain (audit 1290 I-7):
+    ///         - While the chain catches up after a sequencer outage, chain
+    ///           time trails the wall clock and runs faster than it until
+    ///           level again. A sponsor gets a full
+    ///           `MINT_WINDOW` allowance per CHAIN hour, organiser paths stay
+    ///           open past the real end, and notes stay shut until chain time
+    ///           reaches `eventEndTs`.
+    ///         - Blocks not yet derived from L1 (the unsafe head) can be
+    ///           reorged away. Treat a `setAccountKey`, `replace` or cancel
+    ///           as final only at the L1-safe head, and do not leave them to
+    ///           the last hours before `eventEndTs`: after the end, a lost
+    ///           replacement or cancel cannot be redone, and the earlier
+    ///           key's note is valid again.
+    ///         - A chain-id change rebuilds the EIP-712 domain, so nothing
+    ///           replays across a fork; every note signed before it stops
+    ///           matching, and on an ended event those tickets stay locked.
+    ///         - An organiser named as an L1 contract acts here only from its
+    ///           aliased address, so it can never act directly or move its
+    ///           key; an organiser address with no code here belongs to
+    ///           whoever can deploy there; an ERC-1271 wallet named as
+    ///           organiser key can never sign terms. The registering server
+    ///           checks these off chain.
     uint256 public constant MAX_TERMS_SIGNATURE_TTL = 6 hours;
 
     /// @notice `seatOf` for a slot with no seat, and the `toSeat` that moves a
@@ -1533,13 +1566,26 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *      signature it made for a value ahead of the chain. The account's
      *      own address is exempt (retiring the key to it is a lever the
      *      account may pull more than once; it names no other party). Not
-     *      covered: a REGISTRATION key never set as an account key. An account
-     *      must not set one it has moved away from; the app sets its first
-     *      key before its first move, which records it. A call naming the
+     *      covered: a REGISTRATION key never set as an account key (audit 1290
+     *      L-1). An account must not set one it has moved away from. The app
+     *      sets its first key before its first move, which records that one
+     *      key only: an account whose events named several registration keys
+     *      would leave the others unrecorded, so the app registers every event
+     *      under the account's current key. Recording at registration is not
+     *      an option: anyone may register, so a stranger could then burn an
+     *      account's keys. The FIRST call spends an epoch even when it names
+     *      the key the registrations already use, since the stored account
+     *      key is still zero (audit 1290 I-4): every pending organiser
+     *      signature and approval of the account dies with it, so the app
+     *      makes it before issuing any, or inside a key move. A call naming the
      *      current account key is a no-op (no epoch spent), never a revert:
      *      this call rides inside the passkey-removal operation (audit 960
      *      I-3's rule for an emergency lever), which must be atomic, so a
-     *      refusal here undoes the key-ring move with it. Once set, an account
+     *      refusal here undoes the key-ring move with it. The one revert
+     *      that remains is `KeyAlreadyUsed` (audit 1290 L-2), and it undoes
+     *      the move in the same way: a client must derive each new key from
+     *      fresh entropy, never from anything an earlier key came from, and
+     *      must simulate the operation before sending it. Once set, an account
      *      key is never cleared, so an account never falls back to the keys
      *      its registrations named. `revokeSignatures` does not cure a leaked
      *      CURRENT key: only a move does.
@@ -2043,7 +2089,10 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
         // `to == from` lands in place: the slot is already on the holder's own
         // key (a mint or replacement straight onto it), and refusing would
         // strand it locked for good (audit 1286 L-2). Both counters still
-        // move, so a transfer signed while the slot was locked dies here.
+        // move by one, so a transfer signed while the slot was locked, at the
+        // nonce then current, dies here. One the same key signed for the next
+        // nonce becomes valid instead (audit 1290 I-1): it is the holder's own,
+        // who could call `transferSlot` after the note anyway.
         sd.owner = to;
         sd.held = true;
         unchecked {
@@ -2191,8 +2240,11 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *      until the slot next moves by any path or changes seat
      *      (`transferNonces`). The domain stops it being replayed on another
      *      chain or deployment. A `TransferSlot` a card ticket's one-off key
-     *      signed at mint is refused while the locked-key rule holds, and dead
-     *      by then: the note moves the nonce.
+     *      signed at mint, at the nonce then current, is refused while the
+     *      locked-key rule holds, and dead by then: the note moves the nonce
+     *      by one. One it signed for a later nonce survives a note that lands
+     *      in place, on that same key (audit 1290 I-1), which is why that key
+     *      signs its note and nothing else.
      *
      *      EOA SIGNATURES ONLY, deliberately — see "No reentrancy guard" in the
      *      contract header. A slot held by a contract account moves through
@@ -2711,7 +2763,9 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     }
 
     /// @notice Slots remaining to be sold now: zero once the event is cancelled
-    ///         or past its sales cutoff, whatever stamped supply is left.
+    ///         or past its sales cutoff, whatever stamped supply is left. On a
+    ///         seated event the figure is for the seat mint paths only: the
+    ///         general mint paths refuse it (`SeatedEvent`, audit 1290 I-6).
     /// @dev The two zero cases copy the mint paths' guards exactly — `cancelled`
     ///      and `block.timestamp >= eventEndTs` — so a non-zero answer means
     ///      `claimFor`, in the same state and block, will not revert
