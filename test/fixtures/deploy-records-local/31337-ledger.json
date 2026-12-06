@@ -1,0 +1,5 @@
+{
+  "note": "A local-chain record, as tests write and remove beside the real ones. It names the address the test deployer key (0xA11CE) creates at nonce 0, so a deploy from that key must still pass: local-chain records are never deployments.",
+  "chainId": 31337,
+  "ledger": "0xCF75462c9e7fFf4eEB0c50185087a0fb9A056d2b"
+}

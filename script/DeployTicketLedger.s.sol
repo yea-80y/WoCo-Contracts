@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Script.sol";
 import {WoCoTicketLedger, LEDGER_UNLIMITED_MINTS} from "../src/WoCoTicketLedger.sol";
+import {WoCoDeployGuards} from "./WoCoDeployGuards.sol";
 
 /**
  * Deploy WoCoTicketLedger — the allocation ledger, with no payment handling.
@@ -12,22 +13,41 @@ import {WoCoTicketLedger, LEDGER_UNLIMITED_MINTS} from "../src/WoCoTicketLedger.
  * settings belong to WoCoPayments when it ships.
  *
  * Usage:
- *   Arbitrum Sepolia (staging):
+ *   Base Sepolia / Arbitrum Sepolia (staging):
  *     forge script script/DeployTicketLedger.s.sol \
- *       --rpc-url arb_sepolia --broadcast --verify
+ *       --rpc-url base_sepolia --broadcast --verify
  *
- *   Arbitrum One (production — explicit confirmation required: run() refuses
- *   42161 unless CONFIRM_ARBITRUM_ONE_DEPLOY=true, audit 1155 I-6):
- *     CONFIRM_ARBITRUM_ONE_DEPLOY=true forge script script/DeployTicketLedger.s.sol \
- *       --rpc-url arbitrum --broadcast --verify
+ *   Base (production — explicit confirmation required: run() refuses 8453
+ *   unless CONFIRM_BASE_DEPLOY=true, and until WOCO_OWNER_SAFE_BASE names the
+ *   owner's Base Safe):
+ *     CONFIRM_BASE_DEPLOY=true forge script script/DeployTicketLedger.s.sol \
+ *       --rpc-url base --broadcast --verify
  *
- * Dry-run (no broadcast):
- *     forge script script/DeployTicketLedger.s.sol --rpc-url arb_sepolia
+ *   Arbitrum One and every other production chain: REFUSED for version 3,
+ *   whose time rules are argued for Base's clock (audit 1290 L-3). Adding a
+ *   chain is a code change to `_isV3ProductionChain`, made after re-reading
+ *   the contract's clock notes. Versions 1 and 2 stay deployed on Arbitrum.
+ *   Each chain's confirmation counts for that chain only (audit 1155 I-6).
+ *
+ * Dry-run (no broadcast). WRITE_DEPLOYMENT_RECORD=false is required: the
+ * record is written in the simulation, so a dry run without it leaves a
+ * record naming an address nothing was deployed to, and every later run is
+ * refused. If that happens, move the record OUT of deployments/ (renaming it
+ * inside keeps it refused). Never pass --sender or --private-key, and never
+ * read a prediction from a run without --rpc-url: forge then starts that
+ * sender at nonce 1. Use a keyed RPC: a lagging node reads a stale nonce
+ * (refused, re-run).
+ *     WRITE_DEPLOYMENT_RECORD=false forge script script/DeployTicketLedger.s.sol --rpc-url base
  *
  * Required env (none defaulted — each is a decision that cannot be undone
  * cheaply, and a console warning is not a safeguard because forge script
  * output scrolls past):
- *   DEPLOYER_PRIVATE_KEY — pays gas and nothing else; it holds no role.
+ *   DEPLOYER_PRIVATE_KEY — pays gas and nothing else; it holds no role. A key
+ *                          no WoCo deployment record names an address of: a
+ *                          CREATE address is the key and its nonce, so a key
+ *                          reused on a new chain lands its first contracts at
+ *                          the addresses of its first contracts elsewhere.
+ *                          run() refuses any address a record names.
  *   INITIAL_OWNER        — the Safe. It becomes owner AND dispute authority
  *                          in the deploy transaction itself, so no handover is
  *                          left to do and the deployer never holds either role.
@@ -36,8 +56,8 @@ import {WoCoTicketLedger, LEDGER_UNLIMITED_MINTS} from "../src/WoCoTicketLedger.
  *                          answers getThreshold(), native to that chain, and
  *                          neither the sponsor nor the deployer: an L1 Safe
  *                          acting via the bridge arrives aliased and could never
- *                          pass onlyOwner (audit 959 I-2). On Arbitrum One it
- *                          must be exactly WoCo's owner Safe.
+ *                          pass onlyOwner (audit 959 I-2). On Arbitrum One and
+ *                          Base it must be exactly WoCo's owner Safe there.
  *   INITIAL_OWNER_SIGNER — off testnets only: one signer of that Safe (for WoCo,
  *                          the owner's own account). The script refuses a Safe
  *                          that does not list it, so "a Safe" is "our Safe".
@@ -49,8 +69,21 @@ import {WoCoTicketLedger, LEDGER_UNLIMITED_MINTS} from "../src/WoCoTicketLedger.
  *                          M-1). Non-zero and at most 100,000: the first
  *                          sponsor is the hot card key. The Safe retunes it
  *                          later with setSponsorMintCap.
- *   CONFIRM_ARBITRUM_ONE_DEPLOY — Arbitrum One only: must be `true` or run()
- *                          refuses before anything is sent.
+ *   PLANNED_DELEGATE     — optional: the address organisers will name as
+ *   STANDBY_DELEGATE       their replacement delegate, and the standby kept
+ *                          ready for when it is retired (audit 1286 I-12).
+ *                          Delegates are not registered on chain (an
+ *                          organiser's signed approval names one), and swaps
+ *                          are off by default, so neither is needed to deploy.
+ *                          The contract retires every address ever made a
+ *                          sponsor as a delegate, for good, the constructor's
+ *                          included (audit 1286 L-3): a delegate key made later
+ *                          only has to be one that was never a sponsor. When
+ *                          given, each is refused if it is the sponsor, the
+ *                          deployer, the owner or its signer, read back not
+ *                          retired, and recorded. Neither gets a role here.
+ *   CONFIRM_BASE_DEPLOY  — Base only: must be `true` or run() refuses before
+ *                          anything is sent.
  *
  * POST-DEPLOY, IN THIS ORDER (1 before 2 — reversing them opens a window in
  * which every mint reverts NotAuthorised and ticket fulfilment stops):
@@ -60,8 +93,9 @@ import {WoCoTicketLedger, LEDGER_UNLIMITED_MINTS} from "../src/WoCoTicketLedger.
  *   2. Point the server at the new address
  *      (WOCO_EVENT_ADDRESS_LEDGER_{chainId} + WOCO_EVENT_VERSION_{chainId}).
  *   3. Confirm owner() and disputeAuthority() both read the Safe.
+ *   NEVER `addSponsor` either delegate address: it retires it for good.
  */
-contract DeployWoCoTicketLedger is Script {
+contract DeployWoCoTicketLedger is WoCoDeployGuards {
     /// The ledger's EIP-712 domain, written into the deployment record and
     /// checked against the deployed contract before it is.
     string internal constant EIP712_NAME = "WoCoTicketLedger";
@@ -73,8 +107,11 @@ contract DeployWoCoTicketLedger is Script {
         address ownerSigner;
         address sponsor;
         uint256 perHour;
+        address delegate;
+        address standbyDelegate;
         bool writeDeploymentRecord;
         bool confirmArbitrumOne;
+        bool confirmBase;
     }
 
     /// @dev `virtual` ONLY so tests can vary the inputs: `vm.setEnv` writes the
@@ -87,8 +124,11 @@ contract DeployWoCoTicketLedger is Script {
         c.ownerSigner = vm.envOr("INITIAL_OWNER_SIGNER", address(0));
         c.sponsor = vm.envAddress("INITIAL_SPONSOR");
         c.perHour = vm.envUint("INITIAL_SPONSOR_MINTS_PER_HOUR");
+        c.delegate = vm.envOr("PLANNED_DELEGATE", address(0));
+        c.standbyDelegate = vm.envOr("STANDBY_DELEGATE", address(0));
         c.writeDeploymentRecord = vm.envOr("WRITE_DEPLOYMENT_RECORD", true);
         c.confirmArbitrumOne = vm.envOr("CONFIRM_ARBITRUM_ONE_DEPLOY", false);
+        c.confirmBase = vm.envOr("CONFIRM_BASE_DEPLOY", false);
     }
 
     function run() external returns (WoCoTicketLedger ledger) {
@@ -108,26 +148,13 @@ contract DeployWoCoTicketLedger is Script {
             "INITIAL_SPONSOR_MINTS_PER_HOUR above 100000: a cap that high bounds nothing, raise it later with setSponsorMintCap if a sale needs it"
         );
         if (!_isTestnet(block.chainid)) {
-            // No check below can tell OUR Safe from a genuine Safe that happens to
-            // list our signer (a second Safe of ours, or a substituted one), so on
-            // the production chain the address itself is pinned.
-            if (block.chainid == 42161) {
-                // An immutable production deploy is never one by accident.
-                require(c.confirmArbitrumOne, "Set CONFIRM_ARBITRUM_ONE_DEPLOY=true to deploy on Arbitrum One");
-                require(c.owner == WOCO_OWNER_SAFE_ARBITRUM_ONE, "INITIAL_OWNER is not the WoCo owner Safe");
-            }
-            require(c.owner.code.length > 0, "INITIAL_OWNER must be a Safe deployed on this chain");
-            // Code, or answering Safe getters, proves only "a contract" (audits
-            // 960 L-6, 961 M-1): a hand-rolled contract can answer both. The
-            // official proxy's code (codehash) delegates every call to the
-            // singleton in slot 0, and that singleton being an official release
-            // is what makes the getters and signature checks genuine Safe logic.
-            require(_isOfficialSafeProxyCode(c.owner), "INITIAL_OWNER is not an official Safe proxy");
-            require(_isCanonicalSafeProxy(c.owner), "INITIAL_OWNER is not a proxy of an official Safe singleton");
-            require(_safeThreshold(c.owner) > 0, "INITIAL_OWNER does not answer getThreshold() like a Safe");
-            // A genuine Safe is not yet OUR Safe: it must list a signer we hold.
-            require(c.ownerSigner != address(0), "INITIAL_OWNER_SIGNER must be set to a signer of the owner Safe");
-            require(_safeIsOwner(c.owner, c.ownerSigner), "INITIAL_OWNER_SIGNER is not an owner of INITIAL_OWNER");
+            // Version 3's time rules (MAX_TERMS_SIGNATURE_TTL, the end-of-event
+            // hand-off) are argued for Base's clock; Arbitrum's may sit ~24h off
+            // (audit 1290 L-3), and the contract asks for a re-read before any
+            // other chain. Versions 1 and 2 stay where they are.
+            require(_isV3ProductionChain(block.chainid), V3_CHAIN_ONLY);
+            _requirePinnedProductionSafe(c.owner, c.confirmArbitrumOne, c.confirmBase, "INITIAL_OWNER");
+            _requireOfficialSafe(c.owner, c.ownerSigner, "INITIAL_OWNER", "INITIAL_OWNER_SIGNER");
             require(c.owner != c.sponsor, "INITIAL_OWNER must not be the sponsor");
             // The Safe signer's key and the hot card key must stay apart (audit 1059 L-8).
             require(c.ownerSigner != c.sponsor, "INITIAL_OWNER_SIGNER must not be the sponsor");
@@ -136,10 +163,30 @@ contract DeployWoCoTicketLedger is Script {
             // The gas-only deployer key must never double as the hot sponsor (audit 961 L-3).
             require(c.sponsor != deployer, "INITIAL_SPONSOR must not be the deployer");
         }
+        require(
+            c.standbyDelegate == address(0) || c.delegate != address(0),
+            "STANDBY_DELEGATE without PLANNED_DELEGATE: name the delegate it stands in for"
+        );
+        _requireDelegateApart(c.delegate, "PLANNED_DELEGATE", c, deployer);
+        _requireDelegateApart(c.standbyDelegate, "STANDBY_DELEGATE", c, deployer);
+        if (c.standbyDelegate != address(0)) {
+            require(c.standbyDelegate != c.delegate, "STANDBY_DELEGATE must not be PLANNED_DELEGATE");
+        }
+
+        address expected = vm.computeCreateAddress(deployer, vm.getNonce(deployer));
+        _requireUnrecorded(expected, "the ledger");
+        string memory recordPath = string.concat(_recordsDir(), "/", vm.toString(block.chainid), "-ledger3.json");
+        if (c.writeDeploymentRecord) {
+            require(
+                !vm.exists(recordPath),
+                string.concat(recordPath, " exists: move the earlier deploy's record aside first, never write over it")
+            );
+        }
 
         console.log("Deploying WoCoTicketLedger...");
         console.log("  Chain ID:            ", block.chainid);
         console.log("  Deployer (gas only): ", deployer);
+        console.log("  Ledger address:      ", expected);
         console.log("  Owner + dispute auth:", c.owner);
         if (!_isTestnet(block.chainid)) {
             uint256 threshold = _safeThreshold(c.owner);
@@ -150,6 +197,8 @@ contract DeployWoCoTicketLedger is Script {
         }
         console.log("  Initial sponsor:     ", c.sponsor);
         console.log("  Sponsor mints/hour:  ", c.perHour);
+        console.log("  Planned delegate:    ", c.delegate);
+        console.log("  Standby delegate:    ", c.standbyDelegate);
 
         // safe: bounded by MAX_INITIAL_SPONSOR_MINTS_PER_HOUR above
         // forge-lint: disable-next-line(unsafe-typecast)
@@ -159,11 +208,16 @@ contract DeployWoCoTicketLedger is Script {
         ledger = new WoCoTicketLedger(c.owner, c.sponsor, perHour);
         vm.stopBroadcast();
 
+        require(address(ledger) == expected, "ledger address is not the one checked against the records");
         require(ledger.owner() == c.owner, "owner read-back failed");
         require(ledger.disputeAuthority() == c.owner, "dispute authority read-back failed");
         require(ledger.authorisedSponsors(c.sponsor), "sponsor read-back failed");
         (uint32 capBack,,) = ledger.sponsorMintAllowance(c.sponsor);
         require(capBack == perHour, "cap read-back failed");
+        if (c.delegate != address(0)) require(!ledger.retiredDelegates(c.delegate), "PLANNED_DELEGATE reads back retired");
+        if (c.standbyDelegate != address(0)) {
+            require(!ledger.retiredDelegates(c.standbyDelegate), "STANDBY_DELEGATE reads back retired");
+        }
         // The app takes the signing domain from the deployment record and checks
         // it against `eip712Domain()`: the record must state what the chain says.
         (, string memory domainName, string memory domainVersion,,,,) = ledger.eip712Domain();
@@ -173,74 +227,39 @@ contract DeployWoCoTicketLedger is Script {
         console.log("WoCoTicketLedger deployed to:", address(ledger));
 
         if (c.writeDeploymentRecord) {
-            _writeDeployment(address(ledger), deployer, c.owner, c.sponsor, c.perHour);
+            _writeDeployment(recordPath, address(ledger), deployer, c);
         }
     }
 
-    /// @dev Chains where the production checks are skipped: local and public
-    ///      testnets, where a rehearsal may use an EOA owner. Every other chain,
-    ///      including one this script has never seen, gets them (audit 960 I-5).
-    function _isTestnet(uint256 id) internal pure returns (bool) {
-        return id == 31337 || id == 421614 || id == 84532 || id == 11155111 || id == 11155420;
+    /// @dev A delegate shares no key with a role this deploy hands out. The
+    ///      sponsor is the one the contract enforces (it retires it); the others
+    ///      keep the hot delegate key apart from the gas key, the Safe and the
+    ///      Safe's human signer.
+    string internal constant V3_CHAIN_ONLY =
+        "ledger v3's time rules are written for Base: it deploys on Base (8453) or a testnet only";
+
+    /// @dev The production chains version 3 has been reviewed for. Another one
+    ///      is a code change, read against the contract's clock notes first.
+    function _isV3ProductionChain(uint256 id) internal pure virtual returns (bool) {
+        return id == 8453;
     }
 
-    /// @dev A Safe's threshold, or 0 for anything that does not answer
-    ///      `getThreshold()` with exactly one word.
-    function _safeThreshold(address a) internal view returns (uint256) {
-        (bool ok, bytes memory ret) = a.staticcall(abi.encodeWithSignature("getThreshold()"));
-        if (!ok || ret.length != 32) return 0;
-        return abi.decode(ret, (uint256));
+    function _requireDelegateApart(address d, string memory name, Config memory c, address deployer) internal pure {
+        if (d == address(0)) return;
+        require(
+            d != c.sponsor,
+            string.concat(name, " must not be the sponsor: an address ever made a sponsor can never be a delegate")
+        );
+        require(d != deployer, string.concat(name, " must not be the deployer"));
+        require(d != c.owner, string.concat(name, " must not be the owner"));
+        require(d != c.ownerSigner, string.concat(name, " must not be the owner Safe's signer"));
     }
-
-    /// @dev WoCo's owner Safe on Arbitrum One: the registry admin and registrar
-    ///      owner of the live sub-ENS contracts. A redeploy to another Safe edits
-    ///      this line, in review, which is the point.
-    address internal constant WOCO_OWNER_SAFE_ARBITRUM_ONE = 0xD26abFb5fBd37eFBD876e87cB169286eF0f14BA2;
 
     /// @dev Ten times version 1's live cap (10,000 per hour), so it never gets
     ///      in a real deploy's way, yet far below a cap that bounds nothing.
     uint256 internal constant MAX_INITIAL_SPONSOR_MINTS_PER_HOUR = 100_000;
 
-    /// @dev Runtime codehash of the proxy the official SafeProxyFactory deploys,
-    ///      one per release, independent of singleton and factory deployment.
-    ///      The live owner Safe's is 1.4.1 (read on Arbitrum One 2026-09-24).
-    function _isOfficialSafeProxyCode(address a) internal view returns (bool) {
-        bytes32 h = a.codehash;
-        return h == 0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c   // SafeProxy 1.4.1
-            || h == 0xb89c1b3bdf2cf8827818646bce9a8f6e372885f8c55e5c07acbd307cb133b000   // GnosisSafeProxy 1.3.0
-            || h == 0x4e381985ca68b3e5d27b4425fa581c19cf33146d3f887a3cfca96f55528ea46f;  // SafeProxy 1.5.0
-    }
-
-    /// @dev Official Safe singletons (same address on every chain, deterministic
-    ///      deployment), each checked on Arbitrum One on 2026-09-24 to hold code
-    ///      and report its VERSION. A Safe proxy keeps its singleton in slot 0.
-    function _isCanonicalSafeProxy(address a) internal view returns (bool) {
-        address singleton = address(uint160(uint256(vm.load(a, bytes32(0)))));
-        return singleton == 0x29fcB43b46531BcA003ddC8FCB67FFE91900C762  // SafeL2 1.4.1
-            || singleton == 0x41675C099F32341bf84BFc5382aF534df5C7461a  // Safe 1.4.1
-            || singleton == 0xEdd160fEBBD92E350D4D398fb636302fccd67C7e  // SafeL2 1.5.0
-            || singleton == 0xFf51A5898e281Db6DfC7855790607438dF2ca44b  // Safe 1.5.0
-            || singleton == 0x3E5c63644E683549055b9Be8653de26E0B4CD36E  // SafeL2 1.3.0
-            || singleton == 0xd9Db270c1B5E3Bd161E8c8503c55cEABeE709552  // Safe 1.3.0
-            || singleton == 0xfb1bffC9d739B8D520DaF37dF666da4C687191EA  // SafeL2 1.3.0 (eip155)
-            || singleton == 0x69f4D1788e39c87893C980c06EdF4b7f686e2938; // Safe 1.3.0 (eip155)
-    }
-
-    /// @dev True only when `isOwner(signer)` answers one word equal to 1.
-    function _safeIsOwner(address safe, address signer) internal view returns (bool) {
-        (bool ok, bytes memory ret) = safe.staticcall(abi.encodeWithSignature("isOwner(address)", signer));
-        return ok && ret.length == 32 && abi.decode(ret, (uint256)) == 1;
-    }
-
-    function _writeDeployment(
-        address contractAddr,
-        address deployer,
-        address owner,
-        address sponsor,
-        uint256 perHour
-    ) internal {
-        vm.createDir("deployments", true);
-
+    function _writeDeployment(string memory path, address contractAddr, address deployer, Config memory c) internal {
         string memory obj = "deployment";
         vm.serializeString (obj, "contract",              "WoCoTicketLedger");
         vm.serializeString (obj, "version",               EIP712_VERSION);
@@ -248,22 +267,20 @@ contract DeployWoCoTicketLedger is Script {
         vm.serializeString (obj, "eip712Version",         EIP712_VERSION);
         vm.serializeUint   (obj, "chainId",               block.chainid);
         vm.serializeAddress(obj, "deployer",              deployer);
-        vm.serializeAddress(obj, "owner",                 owner);
-        vm.serializeAddress(obj, "disputeAuthority",      owner);
-        vm.serializeAddress(obj, "initialSponsor",        sponsor);
-        vm.serializeUint   (obj, "initialSponsorPerHour", perHour);
+        vm.serializeAddress(obj, "owner",                 c.owner);
+        vm.serializeAddress(obj, "disputeAuthority",      c.owner);
+        vm.serializeAddress(obj, "initialSponsor",        c.sponsor);
+        vm.serializeUint   (obj, "initialSponsorPerHour", c.perHour);
+        vm.serializeAddress(obj, "replacementDelegate",   c.delegate);
+        vm.serializeAddress(obj, "standbyDelegate",       c.standbyDelegate);
+        vm.serializeBytes32(obj, "runtimeCodeHash",       contractAddr.codehash);
         vm.serializeString (obj, "note_payments",         "Holds no funds. Money lives in WoCoPayments (not yet built)");
         string memory json = vm.serializeAddress(obj, "address", contractAddr);
 
         // Version 3's own record. `{chainId}-ledger.json` and `-ledger2.json`
         // are the deployed versions 1 and 2, which the server's records still
         // name: writing over either would lose the only record of where those
-        // events live.
-        string memory path = string.concat(
-            "deployments/",
-            vm.toString(block.chainid),
-            "-ledger3.json"
-        );
+        // events live. An existing v3 record was refused before the deploy.
         vm.writeJson(json, path);
         console.log("Deployment saved to:", path);
     }

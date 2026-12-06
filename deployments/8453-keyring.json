@@ -1,0 +1,16 @@
+{
+  "contract": "WoCoKeyRing",
+  "chainId": 8453,
+  "address": "0xf5dbe22C7C9F1A19ab39DC2770F246e0C4283AAb",
+  "deployedVia": "CREATE2 deterministic-deployment proxy 0x4e59b44847b379578588920cA78FbF26c0B4956C, called by a throwaway Safe's first ERC-4337 op (EntryPoint 0.7, sponsored through Pimlico)",
+  "salt": "0x797f7c8657db930dcf368e11ad923e4546afc59cc8ad1b10d52a7040c5491d39",
+  "saltPreimage": "woco/keyring/anchor/v1",
+  "creationCodeHash": "0x755478e432c13b4425f1c03c67f86b8fdbe22d923f4f8232ddefbcd745d650ee",
+  "runtimeCodeHash": "0x7f402506c7786579d914f632f9bd75c6cbbf625c8d5a5f6ffa7f7432aac44347",
+  "deployTx": "0xec7d5844a6c6f4880ae9e6c752af8962ce78dae24475762c3a9f21f214a80175",
+  "deployBlock": 65332568,
+  "deployedAt": "2026-12-03",
+  "deployerRole": "none - the contract has no owner, admin or upgrade path; the bundle transaction carried two ops, ours and another account's",
+  "basescan": "https://basescan.org/address/0xf5dbe22c7c9f1a19ab39dc2770f246e0c4283aab",
+  "note": "Same address and runtime code as 42161-keyring.json (the Arbitrum CREATE2 data replayed). Runtime hash read on both chains 2026-12-06: equal. Record written 2026-12-06."
+}

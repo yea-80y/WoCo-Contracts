@@ -1,0 +1,4 @@
+{
+  "note": "Test fixture: names the script tests' first CREATE address (deployer 0xA11CE, nonce 0) in checksum case, so the deploy scripts' record check must refuse it",
+  "address": "0xCF75462c9e7fFf4eEB0c50185087a0fb9A056d2b"
+}

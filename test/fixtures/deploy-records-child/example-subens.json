@@ -1,0 +1,4 @@
+{
+  "note": "Test fixture: names the registrar the sub-ENS deployer would create third (deployer contract at 0xA11CE's nonce 0, its nonce 3), in upper case",
+  "wocoRegistrar": "0x1DAA5FC5034CA5ABF813CD8DCF16B2B83CD6BC28"
+}

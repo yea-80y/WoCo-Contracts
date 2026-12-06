@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Script, console} from "forge-std/Script.sol";
+import {console} from "forge-std/Script.sol";
+import {WoCoDeployGuards} from "./WoCoDeployGuards.sol";
 import {WoCoSubEnsDeployer} from "../src/WoCoSubEnsDeployer.sol";
 import {WoCoRegistrar} from "../src/WoCoRegistrar.sol";
 import {L2Registry} from "../src/durin/L2Registry.sol";
@@ -14,16 +15,36 @@ import {L2Resolver} from "../src/durin/L2Resolver.sol";
 ///         the registrar's owner too — and proves the registry runs OUR
 ///         implementation before anything is broadcast.
 ///
-/// @dev Run against Arbitrum Sepolia first, with a Safe there as the admin:
-///        forge script script/DeploySubEnsRegistry.s.sol --rpc-url arb_sepolia --broadcast
+/// @dev Rehearse on a testnet first, with a Safe there as the admin:
+///        forge script script/DeploySubEnsRegistry.s.sol --rpc-url base_sepolia --broadcast
+///      Production (Base):
+///        CONFIRM_BASE_DEPLOY=true forge script script/DeploySubEnsRegistry.s.sol --rpc-url base --broadcast
 ///
 ///      Required env:
 ///        DEPLOYER_PRIVATE_KEY — pays for the one transaction. Holds no role at
-///                               any point.
-///        SPONSOR_ADDRESS      — platform gas-sponsor wallet authorised to mint.
+///                               any point. A key no WoCo deployment record
+///                               names an address of: run() refuses a contract
+///                               at an address a record names (a reused key
+///                               lands its first contracts at the addresses of
+///                               its first contracts on other chains).
+///        SPONSOR_ADDRESS      — platform gas-sponsor wallet authorised to mint
+///                               (the NAMES key, never the ticket key).
 ///        REGISTRY_ADMIN       — the Safe. Holds the admin seat from
 ///                               construction, and so owns the registrar.
-///                               REQUIRED.
+///                               REQUIRED. Off testnets: an official Safe on this
+///                               chain (the ledger script's checks), and on
+///                               Arbitrum One and Base exactly WoCo's owner Safe.
+///        REGISTRY_ADMIN_SIGNER — off testnets: one signer of that Safe.
+///        CONFIRM_BASE_DEPLOY / CONFIRM_ARBITRUM_ONE_DEPLOY — that chain only.
+///      Optional: WRITE_DEPLOYMENT_RECORD (default true off the local chain)
+///      writes `deployments/{chainId}-subens.json`, never over an existing one.
+///      It is written in the simulation: a dry run must set it to false, or
+///      the record names addresses nothing was deployed to and every later
+///      run is refused (move such a record OUT of deployments/; renaming it
+///      inside keeps it refused). Never pass --sender or --private-key, and
+///      never read a prediction from a run without --rpc-url: forge then
+///      starts that sender at nonce 1. Use a keyed RPC: a lagging node reads
+///      a stale nonce (refused, re-run).
 ///
 ///      The parent name is NOT configurable: see `PARENT_NAME`.
 ///
@@ -56,7 +77,7 @@ import {L2Resolver} from "../src/durin/L2Resolver.sol";
 /// before broadcasting. The guard below refuses an address with no code, and an
 /// EOA carrying an EIP-7702 delegation — which is what the Safe's own signer
 /// account is — but it CANNOT catch a well-formed contract you do not control.
-contract DeploySubEnsRegistry is Script {
+contract DeploySubEnsRegistry is WoCoDeployGuards {
     /// @notice The parent name this registry serves, and its namehash.
     /// @dev Fixed rather than configured: a registry initialised under a
     ///      mistyped parent mints normally and answers nothing once L1 points at
@@ -92,9 +113,36 @@ contract DeploySubEnsRegistry is Script {
     /// @return registrarAddress The `WoCoRegistrar`, answering to `REGISTRY_ADMIN`, not yet wired in.
     function run() external returns (address registryAddress, address registrarAddress) {
         uint256 deployerPk = vm.envUint("DEPLOYER_PRIVATE_KEY");
-        address sponsor = vm.envAddress("SPONSOR_ADDRESS");
+        address deployerKey = vm.addr(deployerPk);
+        address sponsor = _sponsorAddress();
         address registryAdmin = _registryAdmin();
+        ProductionInputs memory p = _productionInputs();
         _requireSafeShapedAdmin(registryAdmin);
+        if (!_isTestnet(block.chainid)) {
+            _requirePinnedProductionSafe(registryAdmin, p.confirmArbitrumOne, p.confirmBase, "REGISTRY_ADMIN");
+            _requireOfficialSafe(registryAdmin, p.adminSigner, "REGISTRY_ADMIN", "REGISTRY_ADMIN_SIGNER");
+            require(registryAdmin != deployerKey, "REGISTRY_ADMIN must not be the deployer");
+            require(sponsor != registryAdmin, "SPONSOR_ADDRESS must not be the registry admin");
+            require(sponsor != p.adminSigner, "SPONSOR_ADDRESS must not be the registry admin's signer");
+            require(sponsor != deployerKey, "SPONSOR_ADDRESS must not be the deployer");
+        }
+
+        // The deployer contract is the key's next CREATE; it creates the
+        // implementation, the clone and the registrar, in that order, from its
+        // own nonce 1 (EIP-161).
+        Expected memory e;
+        e.deployerContract = vm.computeCreateAddress(deployerKey, vm.getNonce(deployerKey));
+        e.impl = vm.computeCreateAddress(e.deployerContract, 1);
+        e.registry = vm.computeCreateAddress(e.deployerContract, 2);
+        e.registrar = vm.computeCreateAddress(e.deployerContract, 3);
+        _requireUnrecorded(_expectedAddresses(e), _expectedNames());
+        string memory recordPath = string.concat(_recordsDir(), "/", vm.toString(block.chainid), "-subens.json");
+        if (p.writeRecord) {
+            require(
+                !vm.exists(recordPath),
+                string.concat(recordPath, " exists: move the earlier deploy's record aside first, never write over it")
+            );
+        }
 
         vm.startBroadcast(deployerPk);
         address implAddr;
@@ -107,7 +155,16 @@ contract DeploySubEnsRegistry is Script {
         // ever being sent.
         _assertRegistryRunsOurImplementation(registryAddress, implAddr);
         _assertDeployedState(registryAddress, registrarAddress, registryAdmin, sponsor);
+        require(
+            implAddr == e.impl && registryAddress == e.registry && registrarAddress == e.registrar,
+            "the deployed addresses are not the ones checked against the records"
+        );
 
+        if (!_isTestnet(block.chainid)) {
+            uint256 threshold = _safeThreshold(registryAdmin);
+            console.log("Registry admin Safe threshold:", threshold);
+            if (threshold < 2) console.log("WARNING: the registry admin Safe is 1-of-n - the whole registry rests on one key");
+        }
         console.log("Parent name:        ", PARENT_NAME);
         console.log("L2Registry impl:    ", implAddr);
         console.log("L2Registry (clone): ", registryAddress);
@@ -118,6 +175,38 @@ contract DeploySubEnsRegistry is Script {
         console.log("Authorised sponsor: ", sponsor);
         console.log("NEXT - the registry admin sends, to the registry above:");
         console.logBytes(wiringCall(registrarAddress));
+
+        if (p.writeRecord) _writeDeployment(recordPath, e, registryAdmin, deployerKey, sponsor);
+    }
+
+    /// @dev The record the app's address table is checked against
+    ///      (`apps/server/test/sub-ens-addresses.test.ts`). The deploy transaction
+    ///      and block come from the broadcast receipt, added by hand.
+    function _writeDeployment(
+        string memory path,
+        Expected memory e,
+        address admin,
+        address deployerKey,
+        address sponsor
+    ) internal {
+        string memory obj = "subens";
+        vm.serializeString (obj, "contract",           "SubENSRegistry");
+        vm.serializeUint   (obj, "chainId",            block.chainid);
+        vm.serializeString (obj, "parentName",         PARENT_NAME);
+        vm.serializeBytes32(obj, "baseNode",           PARENT_NODE);
+        vm.serializeAddress(obj, "l2Registry",         e.registry);
+        vm.serializeAddress(obj, "l2RegistryImpl",     e.impl);
+        vm.serializeAddress(obj, "wocoRegistrar",      e.registrar);
+        vm.serializeAddress(obj, "subEnsDeployer",     e.deployerContract);
+        vm.serializeAddress(obj, "registryAdmin",      admin);
+        vm.serializeAddress(obj, "registrarOwner",     admin);
+        vm.serializeAddress(obj, "deployer",           deployerKey);
+        vm.serializeAddress(obj, "authorisedSponsor",  sponsor);
+        vm.serializeString (obj, "registryVersion",    "2.2");
+        vm.serializeBytes32(obj, "l2RegistryImplCodeHash", e.impl.codehash);
+        string memory json = vm.serializeBytes32(obj, "wocoRegistrarCodeHash", e.registrar.codehash);
+        vm.writeJson(json, path);
+        console.log("Deployment saved to:", path);
     }
 
     /// @notice Labels the registrar will never mint.
@@ -162,6 +251,52 @@ contract DeploySubEnsRegistry is Script {
     ///      so a per-test value would race. The guard on it stays in `run()`.
     function _registryAdmin() internal view virtual returns (address) {
         return vm.envAddress("REGISTRY_ADMIN");
+    }
+
+    /// @notice The names sponsor the registrar authorises at construction.
+    /// @dev `virtual` for the same reason as `_registryAdmin`; the guards on it stay in `run()`.
+    function _sponsorAddress() internal view virtual returns (address) {
+        return vm.envAddress("SPONSOR_ADDRESS");
+    }
+
+    struct ProductionInputs {
+        /// One signer of the admin Safe (off testnets): "a Safe" must be "our Safe".
+        address adminSigner;
+        bool confirmArbitrumOne;
+        bool confirmBase;
+        bool writeRecord;
+    }
+
+    /// @dev `virtual` for the same reason as `_registryAdmin`; the guards stay in `run()`.
+    ///      The record is written by default everywhere but the local chain.
+    function _productionInputs() internal view virtual returns (ProductionInputs memory p) {
+        p.adminSigner = vm.envOr("REGISTRY_ADMIN_SIGNER", address(0));
+        p.confirmArbitrumOne = vm.envOr("CONFIRM_ARBITRUM_ONE_DEPLOY", false);
+        p.confirmBase = vm.envOr("CONFIRM_BASE_DEPLOY", false);
+        p.writeRecord = vm.envOr("WRITE_DEPLOYMENT_RECORD", block.chainid != 31337);
+    }
+
+    struct Expected {
+        address deployerContract;
+        address impl;
+        address registry;
+        address registrar;
+    }
+
+    function _expectedAddresses(Expected memory e) internal pure returns (address[] memory a) {
+        a = new address[](4);
+        a[0] = e.deployerContract;
+        a[1] = e.impl;
+        a[2] = e.registry;
+        a[3] = e.registrar;
+    }
+
+    function _expectedNames() internal pure returns (string[] memory n) {
+        n = new string[](4);
+        n[0] = "the sub-ENS deployer";
+        n[1] = "the registry implementation";
+        n[2] = "the registry";
+        n[3] = "the registrar";
     }
 
     /// @notice Creates the registry, its implementation and the registrar.
