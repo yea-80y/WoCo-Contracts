@@ -2413,7 +2413,7 @@ contract WoCoTicketLedgerInvariantTest is Test {
             if (bearer) assertEq(held, handler.seenHandedOver(id, s), "a card ticket is held other than by the note");
             // Fable condition 10: the owner never changes without the epoch a
             // note names, and a seat move never moves it.
-            assertEq(ledger.slotEpochs(id, s), handler.seenOwnerChanges(id, s), "slotEpochs is not the count of owner changes");
+            assertEq(ledger.slotEpochs(id, s), handler.seenOwnerChanges(id, s), "slotEpochs is not the count of owner changes and in-place notes");
             (uint64 first, bytes32 root, bytes32 leaf) = ledger.getSlotHolding(id, s);
             assertTrue(root != bytes32(0), "a claimed slot has no fingerprint");
             bytes32 computed = handler.noteRoot(id, first);

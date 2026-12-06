@@ -63,8 +63,10 @@ uint32 constant LEDGER_UNLIMITED_MINTS = type(uint32).max;
  * address besides the organiser that can cancel, through `forceCancelEvent`;
  * the owner by default), can retire a replacement delegate (`retireDelegate`,
  * which only removes power), and can end bearer minting for good (audit 1152
- * I-11). Each of those levers is instant, global and one-way, so the owner
- * belongs on a multisig, with the dispute authority on a separate signer set
+ * I-11). Each of those levers acts at once and reaches every event, and what
+ * it leads to cannot be undone (a mint, a forced cancel, a retirement, the
+ * bearer switch), so the owner belongs on a multisig, with the dispute
+ * authority on a separate signer set
  * and a standby delegate address kept ready (audit 1286 I-12).
  *
  * The platform keeps two powers in all: minting, within a sponsor's cap, and
@@ -525,9 +527,11 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     /// organiser-signed action, terms AND seat moves, commits to `termsNonces`,
     /// so a signature is dead once used (a seat move by its slot's
     /// `transferNonces`) and dead once any other organiser write or key move
-    /// lands first (audit 1153 L-1). A key moved away from never returns
-    /// (`setAccountKey`), so its signatures stay dead, even ones it made for
-    /// a value ahead of the chain (audit 1286 L-4). Seat moves do not consume it,
+    /// lands first (audit 1153 L-1). An ACCOUNT key moved away from never
+    /// returns, so its signatures stay dead, even ones it made for a value
+    /// ahead of the chain (audit 1286 L-4; `setAccountKey` names the two keys
+    /// this does not cover: the account's own address, and a registration key
+    /// never set as an account key). Seat moves do not consume it,
     /// so several can be signed at once. `forceCancelEvent` leaves it: once
     /// cancelled, every terms and seat path refuses anyway (audit 1152 I-2).
     mapping(bytes32 => uint256) private _termsNonces;
@@ -904,8 +908,8 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     /// @notice A card ticket's note landed: the slot is `holder`'s now, and
     ///         `held`. Emitted after the `SlotTransferred` of the same move, or
     ///         alone when the holder already owned the slot (the note landed in
-    ///         place). `holder` is indexed so this log alone answers "what did
-    ///         key X receive".
+    ///         place). `holder` is indexed so this log alone answers "which
+    ///         card tickets were handed to key X".
     event SlotHandedOver(bytes32 indexed eventId, uint256 indexed slot, address indexed holder);
 
     /// @notice `delegate` can use no replacement approval again: `retireDelegate`,
@@ -1846,7 +1850,7 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *         deadline)`: the organiser's one tap. Anyone may submit.
      * @dev The digest names the slot's owner and `slotEpochs` now, so the
      *      signature dies once the slot moves, and `termsNonces`, so it dies on
-     *      any organiser write. Its window is at most `MAX_TERMS_SIGNATURE_TTL`.
+     *      a terms write or key move. Its window is at most `MAX_TERMS_SIGNATURE_TTL`.
      *      `SlotReplaced.by` is the organiser key.
      */
     function replaceWithSignature(
@@ -1873,11 +1877,13 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      * @dev Counted CUMULATIVELY per event and delegate (`replacementsUsed`),
      *      never per approval, so a re-signed approval can raise the limit and
      *      never refills what was used. The total stays within the approval's
-     *      `budget` and within `REPLACE_CEILING_PERCENT`% of the tickets minted
-     *      so far, at least 1. The approval's window is at most
-     *      `MAX_REPLACE_APPROVAL_TTL`, refused while its `issuedAt` is still
-     *      ahead, dead on any organiser write (`termsNonces`) and once the
-     *      delegate is retired (`retireDelegate`). `SlotReplaced.by` is the
+     *      `budget` and within `REPLACE_CEILING_PERCENT`% of the CARD tickets
+     *      minted so far (`bearerMinted`), at least 1, per delegate. The
+     *      approval's window is at most `MAX_REPLACE_APPROVAL_TTL`, refused
+     *      while its `issuedAt` is still ahead, dead on a terms write or key
+     *      move (`termsNonces`; the organiser's own replacements and seat moves
+     *      do not end it) and once the delegate is retired (`retireDelegate`)
+     *      or was ever a sponsor. `SlotReplaced.by` is the
      *      organiser key, `delegate` the sender. Signing a smaller budget does
      *      not lower a larger one still alive: to lower or end a delegate's
      *      budget, `revokeSignatures` first.
@@ -1988,8 +1994,9 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      * @dev In order: the event exists and is not cancelled; its end
      *      (`eventEndTs`, read live, so a postponement moves the note's date)
      *      has come; the slot is claimed, bearer and not `held`; the signature
-     *      recovers to the slot's owner now; `to` is not zero, the ledger or
-     *      that owner; and `to` is the holder the fingerprint names
+     *      recovers to the slot's owner now; `to` is not zero or the ledger (it
+     *      may be that owner: the note then lands in place, audit 1286 L-2);
+     *      and `to` is the holder the fingerprint names
      *      (`HoldingMismatch`, see `_checkHolding`). `answerKey`, `nkCommit` and
      *      `leaves` are unsigned but bound to the signed `to` through the stored
      *      root or slot leaf, so a submitter can vary nothing. Sets `held`: the
@@ -2211,8 +2218,9 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *      its own type and bound to the fingerprint.
      *
      *      `deadline` is CHAIN time (audit 961 L-2), under the rule stated on
-     *      `registerEvent`'s `eventEndTs`: a signature can stay valid a little
-     *      past the wall-clock deadline while the chain lags, or lapse up to 30
+     *      `registerEvent`'s `eventEndTs`: a signature can stay valid past the
+     *      wall-clock deadline for as long as the chain lags (see
+     *      `MAX_TERMS_SIGNATURE_TTL`), or lapse up to 30
      *      minutes early. To void one for certain, move the slot, which
      *      consumes the nonce.
      *
@@ -2585,8 +2593,8 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     ///         and the organiser key too for the latter. Bound to the slot's
     ///         CURRENT owner and transfer nonce, the event's CURRENT
     ///         `termsNonces` and the target seat's CURRENT `seatNonces`, so it
-    ///         changes whenever the slot moves or reseats, whenever the
-    ///         organiser writes anything, and whenever the target seat is freed.
+    ///         changes whenever the slot moves or reseats, on every terms write
+    ///         or key move, and whenever the target seat is freed.
     function reseatDigest(bytes32 eventId, uint256 slot, uint256 toSeat, uint256 issuedAt, uint256 deadline)
         public
         view
@@ -2734,7 +2742,9 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
     ///      that bounds a leaked key. `UNLIMITED_MINTS` for a sponsor the chain
     ///      can check. Re-adding a removed sponsor keeps its open window
     ///      unless the new cap crosses the unlimited boundary (see
-    ///      `MintAllowance`).
+    ///      `MintAllowance`). One-way: the address can never act as a
+    ///      replacement delegate again, even after `removeSponsor` (audit 1286
+    ///      L-3).
     function addSponsor(address sponsor, uint32 perHour) external onlyOwner {
         _addSponsor(sponsor, perHour);
     }
