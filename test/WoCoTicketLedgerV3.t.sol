@@ -2358,8 +2358,6 @@ contract WoCoTicketLedgerV3Test is Test {
         ledger.cancelEventWithSignature(ids[2], issued, _deadline(), sig);
     }
 
-    /// I-3: after the end the dispute authority still cancels and stops the
-    /// notes; the organiser can still void its own signatures.
     /// I-3: a cancelled event answers "already cancelled" before "too late",
     /// as every other organiser path does, so a retry of a cancel that landed
     /// reads as done, whoever cancelled and whenever.
@@ -2379,6 +2377,8 @@ contract WoCoTicketLedgerV3Test is Test {
         ledger.cancelEvent(forced);
     }
 
+    /// I-3: after the end the dispute authority still cancels and stops the
+    /// notes; the organiser can still void its own signatures.
     function test_Audit1286_AfterTheEndOnlyTheDisputeAuthorityCancels() public {
         bytes32 id = _register();
         (, bytes32[] memory leaves) = _sell(id, 2);

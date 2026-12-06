@@ -2348,7 +2348,8 @@ contract WoCoTicketLedger is Ownable2Step, EIP712 {
      *         Only before `eventEndTs` (`SalesClosed` from then, every form),
      *         like every other organiser term (audit 1286 I-3): after the end
      *         a cancel on this ledger stops only the notes not yet landed, for
-     *         good (and opens refunds on payments, a cost this accepts), so an
+     *         good (on payments it would also open refunds; losing that after
+     *         the end is the cost this rule accepts), so an
      *         organiser key, current or leaked, could void the card tickets
      *         of every past event. An ended event is beyond its organiser
      *         key; the dispute authority can still cancel it.
