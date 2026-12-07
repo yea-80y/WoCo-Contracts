@@ -1,5 +1,6 @@
 {
   "authorisedSponsor": "0x22Faf2B41256359dD70Fc7CC79170905AE3fc1dF",
+  "authorisedSponsorNote": "the NAMES sponsor (v2.2 key split); the ticket ledger's sponsor (8453-ledger3.json initialSponsor) is authorised on nothing here",
   "baseNode": "0x616c19dee44e200629c0e4918ca0fe2f6e85100ea0b354c4f888e11c07a9006f",
   "chainId": 8453,
   "contract": "SubENSRegistry",
@@ -25,5 +26,5 @@
   "wiringNote": "addRegistrar(wocoRegistrar) from the registry admin Safe (its first transaction on Base), sent once the deploy block was finalized; the registry's RegistrarAdded event names wocoRegistrar and registrars(wocoRegistrar) reads back true",
   "verified": "Basescan (Etherscan V2): subEnsDeployer, l2RegistryImpl, wocoRegistrar. Sourcify exact_match: the same three. l2Registry is an EIP-1167 clone of l2RegistryImpl (no source of its own). 2026-12-07",
   "basescan": "https://basescan.org/address/0x89e32dcba48be8dafe3bc4578d3b8314b91f5e7e",
-  "note": "MAINNET woco.eth registry on Base. Phase 5c, 2026-12-07: a fresh pair, names start empty; the live Arbitrum One pair (42161-subens.json) is untouched and stays the one names resolve through until the L1 resolver is pointed here (Phase 5d). Deployed from OUR L2Registry impl (#440 tripwire), admin roles on the owner Safe, deployer = the ledger's gas-only key at nonce 1 (8453-ledger3.json). Rehearsed first on Base Sepolia (84532-subens.json)."
+  "note": "MAINNET woco.eth registry on Base. Phase 5c, 2026-12-07: a fresh pair with no subnames (the registry's one token is woco.eth's own base node, held by the Safe); the live Arbitrum One pair (42161-subens.json) is untouched and stays the one names resolve through until the L1 resolver is pointed here (Phase 5d). Deployed from OUR L2Registry impl (#440 tripwire), admin roles on the owner Safe, deployer = the ledger's gas-only key at nonce 1 (8453-ledger3.json). Rehearsed first on Base Sepolia (84532-subens.json)."
 }

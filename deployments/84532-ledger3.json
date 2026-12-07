@@ -7,6 +7,7 @@
   "eip712Name": "WoCoTicketLedger",
   "eip712Version": "3",
   "initialSponsor": "0xEEaC19FBc4A5844667b9484ffA4b1778973b831d",
+  "initialSponsorNote": "the PRODUCTION ticket sponsor's address: the rehearsal ran the production sponsor arguments unchanged. That key has sent nothing on Base Sepolia (nonce 0, no balance, 2026-12-07)",
   "initialSponsorPerHour": 10000,
   "note_payments": "Holds no funds. Money lives in WoCoPayments (not yet built)",
   "owner": "0x721B60f1671123DaE84CaB3EcF01EC24a8961D9C",

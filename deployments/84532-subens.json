@@ -1,5 +1,6 @@
 {
   "authorisedSponsor": "0x22Faf2B41256359dD70Fc7CC79170905AE3fc1dF",
+  "authorisedSponsorNote": "the PRODUCTION names sponsor's address: the rehearsal ran the production sponsor arguments unchanged. That key has sent nothing on Base Sepolia (nonce 0, no balance, 2026-12-07). The ticket sponsor (84532-ledger3.json initialSponsor) is authorised on nothing here",
   "baseNode": "0x616c19dee44e200629c0e4918ca0fe2f6e85100ea0b354c4f888e11c07a9006f",
   "chainId": 84532,
   "contract": "SubENSRegistry",
