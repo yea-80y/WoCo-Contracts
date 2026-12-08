@@ -254,9 +254,15 @@ contract WoCoRegistrar is EIP712 {
     /// @dev Nothing else. What a name POINTS at is written only under its
     ///      holder's signature (`setContenthashWithSignature`) or by the holder
     ///      at the registry; a sponsor never decides what a name says. The
-    ///      address records are not a choice either: they are the recipient's
-    ///      own address, for the chain's ENSIP-11 coinType and for ETH (60), so
-    ///      the name doubles as the organiser's receive alias.
+    ///      address record is not a choice either: the recipient's own address,
+    ///      for this chain's ENSIP-11 coinType ONLY. A WoCo holder is a smart
+    ///      account, deployed on this chain alone; the same address on any
+    ///      other chain is an account nobody has deployed, which whoever
+    ///      deploys it gets with its FIRST owner key, whatever changed here
+    ///      since. So no line for ETH (60) or any other chain, where a payer
+    ///      would send funds to that empty address (v1-v2.2 wrote 60, copied
+    ///      from Durin's example registrar). A holder who controls an address
+    ///      on another chain writes that line themselves, at the registry.
     function register(string calldata label, address owner_) external onlySponsor returns (bytes32 node) {
         if (!_validLabel(label)) revert InvalidLabel(label);
         if (reserved[keccak256(bytes(label))]) revert LabelIsReserved(label);
@@ -266,9 +272,7 @@ contract WoCoRegistrar is EIP712 {
 
         node = registry.createSubnode(base, label, owner_, new bytes[](0));
 
-        bytes memory addr = abi.encodePacked(owner_);
-        registry.setAddr(node, coinType, addr);
-        registry.setAddr(node, 60, addr);
+        registry.setAddr(node, coinType, abi.encodePacked(owner_));
 
         // ONE check, after the last write: the name still belongs to the
         // address it was minted to, so every record above was written to that

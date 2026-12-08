@@ -117,17 +117,56 @@ contract WoCoRegistrarTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     /// v2.2 (sponsor-key consult): the mint writes the name, its holder and the
-    /// holder's own address records — and nothing a sponsor could choose.
+    /// holder's own address record — and nothing a sponsor could choose.
+    /// 2026-12-08: that record is for THIS chain's coinType only. The holder is a
+    /// smart account deployed here alone; a line for ETH (60), the ENSIP-19
+    /// default EVM coinType or any other chain would send a payer's funds to its
+    /// undeployed twin, which its first owner key takes.
     function test_register_mintsToOrganiserWithOnlyItsOwnAddressRecords() public {
+        vm.recordLogs();
         vm.prank(sponsor);
         bytes32 node = registrar.register("myband", organiser);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
 
         assertEq(registry.owner(node), organiser, "organiser owns the name");
-        assertEq(registry.addr(node), organiser, "addr(60) is the organiser");
         assertEq(registry.addr(node, registrar.coinType()), abi.encodePacked(organiser), "chain addr is the organiser");
+        assertEq(registry.addr(node, 60).length, 0, "the mint wrote an ETH (60) line");
+        assertEq(registry.addr(node), address(0), "the name resolves to an address on ETH");
+        assertEq(registry.addr(node, 0x80000000).length, 0, "the mint wrote a default-EVM line");
+
+        // Every address line the mint wrote, whatever its coinType: exactly one.
+        bytes32 addressChanged = keccak256("AddressChanged(bytes32,uint256,bytes)");
+        bytes32 addrChanged = keccak256("AddrChanged(bytes32,address)");
+        uint256 lines;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter != address(registry)) continue;
+            assertTrue(logs[i].topics[0] != addrChanged, "the mint wrote an ETH (60) line");
+            if (logs[i].topics[0] != addressChanged) continue;
+            (uint256 coinType,) = abi.decode(logs[i].data, (uint256, bytes));
+            assertEq(coinType, registrar.coinType(), "the mint wrote another chain's line");
+            ++lines;
+        }
+        assertEq(lines, 1, "one address line, for this chain");
         assertEq(registry.contenthash(node).length, 0, "the mint wrote a pointer");
         assertEq(bytes(registry.text(node, "description")).length, 0, "the mint wrote a text record");
         assertFalse(registrar.available("myband"), "no longer available");
+    }
+
+    /// On Base (5c, 2026-12-07) the one line is Base's ENSIP-11 coinType,
+    /// 0x80002105; never ETH's, never Arbitrum's (0x8000a4b1).
+    function test_register_onBase_writesOnlyBasesLine() public {
+        vm.chainId(8453);
+        WoCoRegistrar onBase = new WoCoRegistrar(address(registry), sponsor, _reserved());
+        vm.prank(admin);
+        registry.addRegistrar(address(onBase));
+        assertEq(onBase.coinType(), 0x80002105);
+
+        vm.prank(sponsor);
+        bytes32 node = onBase.register("onbase", organiser);
+
+        assertEq(registry.addr(node, 0x80002105), abi.encodePacked(organiser), "Base's line is the organiser");
+        assertEq(registry.addr(node, 60).length, 0, "an ETH (60) line");
+        assertEq(registry.addr(node, 0x8000a4b1).length, 0, "an Arbitrum line");
     }
 
     /// The holder writes its own profile records at the registry: no registrar,
@@ -159,7 +198,7 @@ contract WoCoRegistrarTest is Test {
         registrar.register("My-Band", organiser);
     }
 
-    /// The single ownership check sits after the LAST record write — the ETH
+    /// The single ownership check sits after the LAST record write — the
     /// address record. Against a registry that hands the name away during that
     /// write, registration is refused — so a check moved any earlier would let
     /// this through.
@@ -522,8 +561,8 @@ contract WoCoRegistrarTest is Test {
 
 /// @dev Stands in for a registry that calls out during a registration: it mints
 ///      like the real one, but hands the name to `diverted` (unless it is zero)
-///      while the registrar is still writing records — on the ETH address
-///      record, the LAST write `register` makes.
+///      while the registrar is still writing records — on the address record,
+///      the LAST (since 2026-12-08 the only) write `register` makes.
 contract DivertingRegistry {
     bytes32 public constant baseNode = keccak256("base");
     address public immutable diverted;
@@ -557,7 +596,7 @@ contract DivertingRegistry {
         holders[node] = to;
     }
 
-    function setAddr(bytes32 node, uint256 coinType, bytes calldata) external {
-        if (coinType == 60 && diverted != address(0)) holders[node] = diverted;
+    function setAddr(bytes32 node, uint256, bytes calldata) external {
+        if (diverted != address(0)) holders[node] = diverted;
     }
 }
