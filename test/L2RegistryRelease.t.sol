@@ -95,15 +95,22 @@ contract L2RegistryReleaseTest is Test {
     /// cannot mask a missing version bump.
     function test_Release_ClearsRecordsInTheSameTransaction() public {
         bytes32 node = _register("venue", organiser);
+        uint256 chainLine = registrar.coinType();
+        // The mint writes only the chain's line (2026-12-08); an ETH line is the
+        // holder's own, written at the registry, and goes with the release too.
+        vm.prank(organiser);
+        registry.setAddr(node, 60, abi.encodePacked(organiser));
         assertEq(registry.contenthash(node), SWARM_HASH, "precondition: site is set");
         assertEq(registry.text(node, "url"), "https://old-holder.example", "precondition: text is set");
-        assertEq(registry.addr(node, 60), abi.encodePacked(organiser), "precondition: addr is set");
+        assertEq(registry.addr(node, chainLine), abi.encodePacked(organiser), "precondition: addr is set");
+        assertEq(registry.addr(node, 60), abi.encodePacked(organiser), "precondition: the holder's ETH line is set");
 
         vm.prank(organiser);
         registry.release(node);
 
         assertEq(registry.contenthash(node), "", "contenthash still resolves");
         assertEq(registry.text(node, "url"), "", "text record still resolves");
+        assertEq(registry.addr(node, chainLine), "", "the chain's addr still resolves to the old holder");
         assertEq(registry.addr(node, 60), "", "addr(60) still resolves to the old holder");
     }
 
@@ -378,7 +385,8 @@ contract L2RegistryReleaseTest is Test {
 
         assertEq(registry.text(node, "url"), "", "new holder inherited the old text record");
         assertEq(registry.contenthash(node).length, 0, "new holder inherited the old site pointer");
-        assertEq(registry.addr(node, 60), abi.encodePacked(stranger), "addr(60) is not the new holder");
+        assertEq(registry.addr(node, registrar.coinType()), abi.encodePacked(stranger), "the chain's addr is not the new holder");
+        assertEq(registry.addr(node, 60).length, 0, "the re-mint wrote an ETH line");
     }
 
     /// Pins the footgun documented on `lastRelease`: the record is history and

@@ -14,8 +14,8 @@ import {IUniversalSignatureValidator} from "./durin/interfaces/IUniversalSignatu
 /// @dev WHAT THE SPONSOR CAN DO, and nothing more (Fable sponsor-key consult,
 ///      2026-09-19; owner adopted it the same day):
 ///        - create an EMPTY name for a recipient: `register` writes the name,
-///          its holder and the holder's own address records, never what the
-///          name points at;
+///          its holder and the holder's own address record (this chain's line
+///          only), never what the name points at;
 ///        - pay for what a holder signed: `setContenthashWithSignature` writes
 ///          a name's contenthash only under its holder's EIP-712 signature, and
 ///          anyone may submit it.
@@ -156,7 +156,8 @@ contract WoCoRegistrar is EIP712 {
     /// @dev The same ceiling, for the same reasons, as
     ///      `L2Registry.MAX_RELEASE_SIGNATURE_TTL`: it bounds how early a
     ///      signature is ACCEPTED, not its age, and it is this long because the
-    ///      clock it is compared with is Arbitrum's, which may run a day behind.
+    ///      clock it is compared with is the L2's (Arbitrum's may run a day
+    ///      behind).
     ///      The nonce makes every signature single use.
     uint256 public constant MAX_POINTER_SIGNATURE_TTL = 48 hours;
 
@@ -250,13 +251,20 @@ contract WoCoRegistrar is EIP712 {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Sponsor-submitted mint, the only way this registrar creates a
-    ///         name: the name, its holder, and the holder's own address records.
+    ///         name: the name, its holder, and the holder's own address record
+    ///         (this chain's line only).
     /// @dev Nothing else. What a name POINTS at is written only under its
     ///      holder's signature (`setContenthashWithSignature`) or by the holder
     ///      at the registry; a sponsor never decides what a name says. The
-    ///      address records are not a choice either: they are the recipient's
-    ///      own address, for the chain's ENSIP-11 coinType and for ETH (60), so
-    ///      the name doubles as the organiser's receive alias.
+    ///      address record is not a choice either: the recipient's own address,
+    ///      for this chain's ENSIP-11 coinType ONLY. A WoCo holder is a smart
+    ///      account, deployed on this chain alone; the same address on any
+    ///      other chain is an account nobody has deployed, which whoever
+    ///      deploys it gets with its FIRST owner key, whatever changed here
+    ///      since. So no line for ETH (60) or any other chain, where a payer
+    ///      would send funds to that empty address (v1-v2.2 wrote 60, copied
+    ///      from Durin's example registrar). A holder who controls an address
+    ///      on another chain writes that line themselves, at the registry.
     function register(string calldata label, address owner_) external onlySponsor returns (bytes32 node) {
         if (!_validLabel(label)) revert InvalidLabel(label);
         if (reserved[keccak256(bytes(label))]) revert LabelIsReserved(label);
@@ -266,9 +274,7 @@ contract WoCoRegistrar is EIP712 {
 
         node = registry.createSubnode(base, label, owner_, new bytes[](0));
 
-        bytes memory addr = abi.encodePacked(owner_);
-        registry.setAddr(node, coinType, addr);
-        registry.setAddr(node, 60, addr);
+        registry.setAddr(node, coinType, abi.encodePacked(owner_));
 
         // ONE check, after the last write: the name still belongs to the
         // address it was minted to, so every record above was written to that
