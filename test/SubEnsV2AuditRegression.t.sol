@@ -116,7 +116,7 @@ contract SubEnsV2AuditRegressionTest is Test {
         }
 
         assertEq(registry.contenthash(node), SITE);
-        assertEq(registry.addr(node), holder);
+        assertEq(registry.addr(node, registrar.coinType()), abi.encodePacked(holder));
         assertEq(bytes(registry.text(node, "url")).length, 0);
         assertEq(registry.contenthash(base).length, 0);
     }
@@ -296,7 +296,7 @@ contract SubEnsV2AuditRegressionTest is Test {
         assertEq(receiver.calls(), 0, "the recipient was called during the mint");
         assertEq(registry.owner(node), address(receiver));
         assertFalse(registrar.available("coolbrand"));
-        assertEq(registry.addr(node), address(receiver));
+        assertEq(registry.addr(node, registrar.coinType()), abi.encodePacked(address(receiver)));
         assertEq(registry.contenthash(node).length, 0, "the registrar wrote a pointer at mint");
     }
 
@@ -319,7 +319,7 @@ contract SubEnsV2AuditRegressionTest is Test {
         assertEq(registry.owner(node), victim);
         assertEq(registry.contenthash(node).length, 0, "the next registrant inherited the contenthash");
         assertEq(bytes(registry.text(node, "avatar")).length, 0, "the next registrant inherited a text record");
-        assertEq(registry.addr(node), victim);
+        assertEq(registry.addr(node, registrar.coinType()), abi.encodePacked(victim));
     }
 
     /// The same, for the case that made v1's defect reachable from a plain

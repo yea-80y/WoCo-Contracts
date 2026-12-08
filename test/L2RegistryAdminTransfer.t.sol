@@ -264,13 +264,16 @@ contract L2RegistryAdminTransferTest is Test {
         vm.prank(organiser);
         registry.setText(node, "url", "https://squatter.example");
 
-        assertEq(registry.addr(node), organiser, "precondition: addr set at mint");
+        // The mint writes the chain's line only (2026-12-08).
+        uint256 chainLine = registrar.coinType();
+        assertEq(registry.addr(node, chainLine), abi.encodePacked(organiser), "precondition: addr set at mint");
         assertEq(registry.text(node, "url"), "https://squatter.example");
 
         vm.prank(admin);
         registry.adminTransfer(node, claimant);
 
-        assertEq(registry.addr(node), address(0), "addr record survived");
+        assertEq(registry.addr(node, chainLine).length, 0, "addr record survived");
+        assertEq(registry.addr(node), address(0), "an ETH addr record appeared");
         assertEq(registry.text(node, "url"), "", "text record survived");
 
         // And the new holder can set their own.
