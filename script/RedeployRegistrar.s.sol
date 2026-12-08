@@ -91,6 +91,12 @@ contract RedeployRegistrar is Script {
             "PREVIOUS_REGISTRAR is not owned by the registry admin - retire its sponsor separately"
         );
 
+        // A mistyped sponsor would be authorised on the new registrar, and the
+        // printed `removeSponsor` would retire nothing on the previous one.
+        require(
+            c.previousRegistrar == address(0) || WoCoRegistrar(c.previousRegistrar).authorisedSponsors(c.sponsor),
+            "SPONSOR_ADDRESS is not the previous registrar's sponsor"
+        );
         vm.startBroadcast(c.deployerPk);
         WoCoRegistrar registrar = new WoCoRegistrar(c.registryAddress, c.sponsor, reservedLabels());
         vm.stopBroadcast();

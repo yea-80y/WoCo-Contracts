@@ -361,11 +361,15 @@ contract SubEnsV2AuditRegressionTest is Test {
     function test_924F5_aPlainTransferClearsTheSellersRecords() public {
         bytes32 node = _register("venue", holder, SITE);
         address buyerAddr = makeAddr("buyer");
+        // The mint's one address line is the chain's (2026-12-08).
+        uint256 chainLine = registrar.coinType();
+        assertEq(registry.addr(node, chainLine), abi.encodePacked(holder), "precondition: the mint's address line");
 
         vm.prank(holder);
         registry.transferFrom(holder, buyerAddr, uint256(node));
 
-        assertEq(registry.addr(node), address(0), "the buyer's name still pays the seller");
+        assertEq(registry.addr(node, chainLine).length, 0, "the buyer's name still pays the seller");
+        assertEq(registry.addr(node), address(0), "the buyer's name pays someone on ETH");
         assertEq(registry.contenthash(node).length, 0, "the buyer's name still shows the seller's site");
     }
 

@@ -160,6 +160,19 @@ contract RedeployRegistrarTest is ScriptEnvFixture {
         script.run();
     }
 
+    /// A sponsor the previous registrar does not authorise is a typo: it would be
+    /// authorised on the new registrar, and the printed `removeSponsor` would retire
+    /// nothing (Fable sign-off 2026-12-08). Refused before anything is deployed.
+    function test_Redeploy_RefusesASponsorThePreviousRegistrarDoesNotAuthorise() public {
+        WoCoRegistrar other = new WoCoRegistrar(address(registry), makeAddr("another sponsor"), new string[](0));
+        vm.prank(address(safe));
+        registry.addRegistrar(address(other));
+
+        RedeployRegistrar script = new WithInputs(address(other));
+        vm.expectRevert("SPONSOR_ADDRESS is not the previous registrar's sponsor");
+        script.run();
+    }
+
     /// A registry for another name is refused before anything is deployed
     /// (Fable sign-off F5).
     function test_Redeploy_RefusesARegistryForAnotherName() public {

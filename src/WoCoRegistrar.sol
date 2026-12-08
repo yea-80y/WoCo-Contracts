@@ -14,8 +14,8 @@ import {IUniversalSignatureValidator} from "./durin/interfaces/IUniversalSignatu
 /// @dev WHAT THE SPONSOR CAN DO, and nothing more (Fable sponsor-key consult,
 ///      2026-09-19; owner adopted it the same day):
 ///        - create an EMPTY name for a recipient: `register` writes the name,
-///          its holder and the holder's own address records, never what the
-///          name points at;
+///          its holder and the holder's own address record (this chain's line
+///          only), never what the name points at;
 ///        - pay for what a holder signed: `setContenthashWithSignature` writes
 ///          a name's contenthash only under its holder's EIP-712 signature, and
 ///          anyone may submit it.
@@ -156,7 +156,8 @@ contract WoCoRegistrar is EIP712 {
     /// @dev The same ceiling, for the same reasons, as
     ///      `L2Registry.MAX_RELEASE_SIGNATURE_TTL`: it bounds how early a
     ///      signature is ACCEPTED, not its age, and it is this long because the
-    ///      clock it is compared with is Arbitrum's, which may run a day behind.
+    ///      clock it is compared with is the L2's (Arbitrum's may run a day
+    ///      behind).
     ///      The nonce makes every signature single use.
     uint256 public constant MAX_POINTER_SIGNATURE_TTL = 48 hours;
 
@@ -250,7 +251,8 @@ contract WoCoRegistrar is EIP712 {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Sponsor-submitted mint, the only way this registrar creates a
-    ///         name: the name, its holder, and the holder's own address records.
+    ///         name: the name, its holder, and the holder's own address record
+    ///         (this chain's line only).
     /// @dev Nothing else. What a name POINTS at is written only under its
     ///      holder's signature (`setContenthashWithSignature`) or by the holder
     ///      at the registry; a sponsor never decides what a name says. The
