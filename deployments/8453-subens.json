@@ -27,7 +27,7 @@
   "deployGasUsed": 7351371,
   "deployedAt": "2026-12-07T01:49:31Z",
   "sourceCommit": "39271ff82cd1e04bbadaa449a0a07bbbe294cc5f",
-  "deployNote": "deployTx, deployBlock, deployGasUsed, deployedAt and sourceCommit are the 5c pair deploy: the registry, and with it wocoRegistrarPrev20261211",
+  "deployNote": "deployer, subEnsDeployer, deployTx, deployBlock, deployGasUsed, deployedAt and sourceCommit are the 5c pair deploy: the registry, and with it wocoRegistrarPrev20261211. The current registrar's are the wocoRegistrar* fields",
   "wiringTx": "0x6edbbdada2f07a5c033e756d6d237bd48f7db689e22d6afdc563f6ce95ecd985",
   "wiringBlock": 69097713,
   "wiredAt": "2026-12-11T17:25:18Z",

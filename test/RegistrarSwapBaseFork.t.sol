@@ -34,6 +34,8 @@ contract RegistrarSwapBaseForkTest is Test {
     address safe;
     address sponsor;
     address deployed;
+    bytes32 recordedCodeHash;
+    bytes32 retiredCodeHash;
 
     function setUp() public {
         string memory rpc = vm.envOr("BASE_RPC_URL", string(""));
@@ -47,6 +49,8 @@ contract RegistrarSwapBaseForkTest is Test {
         registry = L2Registry(vm.parseJsonAddress(record, ".l2Registry"));
         oldRegistrar = WoCoRegistrar(vm.parseJsonAddress(record, ".wocoRegistrar"));
         retired = WoCoRegistrar(vm.parseJsonAddress(record, ".wocoRegistrarPrev20261211"));
+        recordedCodeHash = vm.parseJsonBytes32(record, ".wocoRegistrarCodeHash");
+        retiredCodeHash = vm.parseJsonBytes32(record, ".wocoRegistrarCodeHashPrev20261211");
         safe = vm.parseJsonAddress(record, ".registryAdmin");
         sponsor = vm.parseJsonAddress(record, ".authorisedSponsor");
         deployed = vm.envOr("NEW_REGISTRAR", address(0));
@@ -62,14 +66,25 @@ contract RegistrarSwapBaseForkTest is Test {
     }
 
     /// The 12-11 swap as recorded: the retired registrar is out of the registry and
-    /// without its sponsor, and the recorded one mints with Base's line alone.
+    /// without its sponsor, never minted, and the recorded one mints with Base's line alone.
     function test_fork_recordedSwap_retiredIsOutAndMintsCarryNoEthLine() public {
+        assertEq(address(oldRegistrar).codehash, recordedCodeHash, "wocoRegistrarCodeHash");
+        assertEq(address(retired).codehash, retiredCodeHash, "wocoRegistrarCodeHashPrev20261211");
         assertFalse(registry.registrars(address(retired)), "retired registrar still enrolled");
         assertFalse(retired.authorisedSponsors(sponsor), "retired registrar kept its sponsor");
         assertTrue(registry.registrars(address(oldRegistrar)), "recorded registrar not enrolled");
         assertEq(oldRegistrar.owner(), safe);
 
-        vm.expectRevert();
+        // It never minted, so no name carries the ETH (60) line it wrote. Its
+        // registrar-wide window is written by every charged mint and reset by
+        // nothing; the one uncharged mint, a holder retaking a label they
+        // released, needs an earlier mint, and it was this registry's only
+        // registrar until the swap.
+        (uint64 end, uint32 count) = retired.globalMintWindow();
+        assertEq(end, 0, "the retired registrar minted");
+        assertEq(count, 0, "the retired registrar minted");
+
+        vm.expectRevert(abi.encodeWithSelector(WoCoRegistrar.NotAuthorisedSponsor.selector, sponsor));
         vm.prank(sponsor);
         retired.register("retired-registrar", makeAddr("someone"));
 
