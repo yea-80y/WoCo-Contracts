@@ -15,17 +15,22 @@ import {WoCoRegistrar} from "../src/WoCoRegistrar.sol";
 /// @dev    Skips without BASE_RPC_URL. Addresses come from deployments/8453-subens.json,
 ///         so the rehearsal is of the recorded deployment, not of copied constants.
 ///
-///         NEW_REGISTRAR (optional): the registrar REALLY deployed for the swap. The
-///         same checks then run against it instead of a fork-deployed one: before the
-///         Safe signs (the batch is sent on the fork), and after (already enrolled:
-///         nothing is sent). Between the Safe transaction and the record update the
-///         recorded registrar is retired, so run with NEW_REGISTRAR until the record
-///         names the new one.
+///         The swap was made on 2026-12-11 and the record updated: `wocoRegistrar` is
+///         the registrar it brought in, `wocoRegistrarPrev20261211` the one it retired.
+///         The `test_fork_swap_*` rehearsals now replace the CURRENT registrar with a
+///         fork-deployed one (the path of any later swap); `test_fork_recordedSwap_*`
+///         pins the swap that was made.
+///
+///         NEW_REGISTRAR (optional, for a swap whose record is not yet updated): the
+///         registrar REALLY deployed for it. The same checks then run against it
+///         instead of a fork-deployed one: before the Safe signs (the batch is sent on
+///         the fork), and after (already enrolled: nothing is sent).
 contract RegistrarSwapBaseForkTest is Test {
     uint256 constant BASE_COIN_TYPE = 0x80002105;
 
     L2Registry registry;
     WoCoRegistrar oldRegistrar;
+    WoCoRegistrar retired;
     address safe;
     address sponsor;
     address deployed;
@@ -41,21 +46,39 @@ contract RegistrarSwapBaseForkTest is Test {
         assertEq(vm.parseJsonUint(record, ".chainId"), 8453);
         registry = L2Registry(vm.parseJsonAddress(record, ".l2Registry"));
         oldRegistrar = WoCoRegistrar(vm.parseJsonAddress(record, ".wocoRegistrar"));
+        retired = WoCoRegistrar(vm.parseJsonAddress(record, ".wocoRegistrarPrev20261211"));
         safe = vm.parseJsonAddress(record, ".registryAdmin");
         sponsor = vm.parseJsonAddress(record, ".authorisedSponsor");
         deployed = vm.envOr("NEW_REGISTRAR", address(0));
+        assertTrue(deployed != address(oldRegistrar), "NEW_REGISTRAR is the recorded registrar: run without it");
 
         assertEq(registry.owner(), safe, "registry admin is not the recorded Safe");
         assertEq(oldRegistrar.coinType(), BASE_COIN_TYPE);
         if (deployed == address(0) || !registry.registrars(deployed)) {
-            // Before the swap: the deployment is as recorded, and the old registrar
-            // still mints (with ETH's line - what this swap exists to end).
-            assertTrue(registry.registrars(address(oldRegistrar)), "old registrar not enrolled");
+            // Before a swap: the deployment is as recorded.
+            assertTrue(registry.registrars(address(oldRegistrar)), "recorded registrar not enrolled");
             assertTrue(oldRegistrar.authorisedSponsors(sponsor), "names sponsor not authorised");
-            // No name minted through the old registrar: each would carry an ETH
-            // line WoCo can never remove. The one token is woco.eth's base node.
-            assertEq(registry.totalSupply(), 1, "a name exists on Base");
         }
+    }
+
+    /// The 12-11 swap as recorded: the retired registrar is out of the registry and
+    /// without its sponsor, and the recorded one mints with Base's line alone.
+    function test_fork_recordedSwap_retiredIsOutAndMintsCarryNoEthLine() public {
+        assertFalse(registry.registrars(address(retired)), "retired registrar still enrolled");
+        assertFalse(retired.authorisedSponsors(sponsor), "retired registrar kept its sponsor");
+        assertTrue(registry.registrars(address(oldRegistrar)), "recorded registrar not enrolled");
+        assertEq(oldRegistrar.owner(), safe);
+
+        vm.expectRevert();
+        vm.prank(sponsor);
+        retired.register("retired-registrar", makeAddr("someone"));
+
+        address holder = makeAddr("a Safe account");
+        vm.prank(sponsor);
+        bytes32 node = oldRegistrar.register("recorded-registrar", holder);
+        assertEq(registry.addr(node, BASE_COIN_TYPE), abi.encodePacked(holder), "Base's line");
+        assertEq(registry.addr(node, 60).length, 0, "an ETH (60) line");
+        assertEq(registry.addr(node), address(0), "the name resolves on ETH");
     }
 
     function _swap() internal returns (WoCoRegistrar fresh) {
